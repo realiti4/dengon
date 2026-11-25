@@ -736,6 +736,18 @@ func (s *Store) Pending(ctx context.Context, asker Party) ([]Request, error) {
 ORDER BY a.created_ms, a.id`, asker.Host, asker.Session, s.now().Add(-GrantLifetime).UnixMilli())
 }
 
+// AnsweredFor returns the requests asked by chats of one editor whose answers
+// are recorded, are to be brought to the asking chat, and have not been yet.
+// It is how answers reach Codex chats, which have no server of their own
+// watching for them: whichever process records or notices an answer hands it
+// to Codex's queue.
+func (s *Store) AnsweredFor(ctx context.Context, host string) ([]Request, error) {
+	return s.query(ctx, `
+  AND a.from_host = ? AND r.id IS NOT NULL AND a.on_reply = 'wake'
+  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = r.id AND x.state = 'shown')
+ORDER BY r.created_ms, a.id`, host)
+}
+
 // ClaimPosting reserves the right to hand one answer to its asker's chat, so
 // that two processes serving the same chat cannot both post it. It returns
 // false when the answer has already been shown, or when another process

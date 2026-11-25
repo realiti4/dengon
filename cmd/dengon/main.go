@@ -183,9 +183,11 @@ func runMCP(args []string) error {
 		socket, token := os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET"), os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN")
 		if socket != "" {
 			cfg.Post = func(text string) error { return claude.Post(socket, token, text) }
-			go server.RunDelivery(ctx, cfg, time.Second)
 		}
 	}
+	// Every server serves: a Claude chat's own deliveries, and for all of
+	// them the answers that Codex chats asked to be told about.
+	go server.RunDelivery(ctx, cfg, time.Second)
 	srv := server.New(cfg)
 	// Standard output carries the protocol, so nothing else may be printed there.
 	return srv.Run(ctx, &mcp.StdioTransport{})
@@ -350,6 +352,17 @@ func runHook(args []string) error {
 	}
 	trace["at"] = time.Now().Format("2006-01-02 15:04:05")
 	appendHookLog(hook.Describe(trace))
+	// The end of a turn may just have recorded an answer that a Codex chat
+	// asked to be told about. Nothing else is watching for that chat.
+	if dbPath, err := defaultDB(); err == nil {
+		if st, err := openStore(""); err == nil {
+			server.DeliverToCodex(context.Background(), server.Config{
+				Host: "codex", Store: st, Getenv: os.Getenv, Queue: codex.Queue,
+				DataDir: filepath.Dir(dbPath), Machine: machineName(), Titles: codex.Titles,
+			})
+			st.Close()
+		}
+	}
 	fmt.Print(stdout)
 	return nil
 }

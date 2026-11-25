@@ -1317,17 +1317,134 @@ func TestHeldQuestionsAreLimitedAndARepeatIsNotANewOne(t *testing.T) {
 	asker.ok("ask", map[string]any{"body": "With the go-ahead."})
 }
 
-// Only Claude chats ask in this build. Held requests need no go-ahead, so this
-// has to be said outright: nothing else would stop a Codex chat from asking.
-func TestOnlyAClaudeChatCanAskInThisBuild(t *testing.T) {
+// A Codex chat can ask and send as a Claude chat can. Its message reaches a
+// Claude chat through that chat's own server and says which editor it came
+// from. The reply comes back the way the Codex chat asked for it: held until
+// it is opened, or handed to Codex's own queue, once, by whichever process
+// recorded it, since no server watches on behalf of a Codex chat.
+func TestACodexChatCanAskToo(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "dengon.db")
-	codex := connect(t, db, "codex", "thread-a")
-	codex.acceptQueue()
-	if text := codex.refused("ask", map[string]any{"to": "codex:thread-r", "body": "From Codex."}); !strings.Contains(text, "only Claude chats can ask") {
-		t.Fatalf("a Codex chat must not be able to ask:\n%s", text)
+	asking := connect(t, db, "codex", "thread-asking")
+	sent := asking.acceptQueue()
+	frontend := connectIn(t, db, "claude", "bbbbbbbb-chat-frontend", "/work/frontend")
+	queued := frontend.acceptQueue() // what the Claude chat's server hands to Codex
+	ctx := context.Background()
+	asking.store.Touch(ctx, frontend.party, "/work/frontend", "desk-1", "running")
+	// The Codex chat works in a folder of its own, as its editor reported.
+	project := t.TempDir()
+	asking.store.Touch(ctx, asking.party, project, "desk-1", "Stop")
+	os.WriteFile(filepath.Join(project, "contract.md"), []byte("contract v0.7\n"), 0o644)
+	frontend.ok("who", map[string]any{"call_me": "Frontend"})
+
+	// Held, with a file named relative to the Codex chat's own folder.
+	held := idIn(t, asking.ok("ask", map[string]any{"to": "Frontend", "body": "Check stage 4.", "files": []string{"contract.md"}}))
+	if got, _ := asking.store.Get(ctx, held); got.Asker != asking.party || got.Project != project || !got.Held || got.Authorised || len(got.Files) != 1 {
+		t.Fatalf("the request is the Codex chat's, from its own folder, held and plain: %+v", got)
 	}
-	if requests, _, _ := codex.store.Counts(context.Background()); requests != 0 {
-		t.Fatalf("nothing may be stored, got %d", requests)
+	if len(*sent) != 0 {
+		t.Fatalf("a message to a Claude chat does not go through Codex's queue")
+	}
+	if n := DeliverRequests(ctx, frontend.cfg); n != 1 || !strings.Contains(frontend.inbox[0], "From: the Codex chat codex:thread-asking, working in "+project) {
+		t.Fatalf("the Claude chat is told which chat and which editor it came from: %d posted\n%s", n, strings.Join(frontend.inbox, "\n"))
+	}
+	frontend.ok("reply", map[string]any{"request_id": held, "body": "Stage 4 confirmed."})
+	if len(*queued) != 0 || len(*sent) != 0 {
+		t.Fatalf("a held reply is not handed to the Codex chat by itself")
+	}
+	if opened := asking.ok("read", map[string]any{"request_id": held}); !strings.Contains(opened, "Stage 4 confirmed.") {
+		t.Fatalf("the Codex chat opens the held reply when asked:\n%s", opened)
+	}
+
+	// "... and tell me what they say": the reply is handed to Codex's queue for the asking chat, once.
+	told := asking.ok("ask", map[string]any{"to": "Frontend", "body": "Is stage 5 compatible?", "on_reply": "wake"})
+	wake := idIn(t, told)
+	if !strings.Contains(told, "posted into this chat by itself") {
+		t.Fatalf("the Codex chat is told the reply will come by itself:\n%s", told)
+	}
+	DeliverRequests(ctx, frontend.cfg)
+	frontend.ok("reply", map[string]any{"request_id": wake, "body": "Compatible."})
+	if len(*queued) != 1 || (*queued)[0].thread != "thread-asking" {
+		t.Fatalf("the reply is handed to Codex's queue for the chat that asked, at once: %+v", *queued)
+	}
+	for _, want := range []string{"[Dengon] The other chat has replied to request " + wake, "----------\nCompatible.\n----------", "because this chat asked to be told"} {
+		if !strings.Contains((*queued)[0].message, want) {
+			t.Fatalf("what is handed over lacks %q:\n%s", want, (*queued)[0].message)
+		}
+	}
+	// It must not look like a request to the chat that receives it.
+	if strings.HasPrefix(strings.TrimSpace((*queued)[0].message), "[dengon request ") {
+		t.Fatalf("an answer handed to a Codex chat must not carry a request's tag")
+	}
+	for i := 0; i < 3; i++ {
+		if n := DeliverToCodex(ctx, frontend.cfg) + DeliverToCodex(ctx, asking.cfg); n != 0 {
+			t.Fatalf("an answer is handed over once")
+		}
+	}
+	if len(*queued)+len(*sent) != 1 {
+		t.Fatalf("one answer, one message: %d", len(*queued)+len(*sent))
+	}
+	// An answer for a Claude chat is never handed to Codex's queue.
+	frontend.ok("ask", map[string]any{"to": "codex:thread-asking", "body": "And back.", "on_reply": "wake"})
+	if len(*queued) != 2 || !strings.HasPrefix((*queued)[1].message, "[dengon request ") {
+		t.Fatalf("the Claude chat's request goes to the Codex chat through the queue: %+v", *queued)
+	}
+	back := mustPending(t, frontend)[0]
+	asking.ok("reply", map[string]any{"request_id": back, "body": "Received."})
+	if DeliverToCodex(ctx, asking.cfg) != 0 || len(*queued) != 2 || len(*sent) != 0 {
+		t.Fatalf("an answer meant for a Claude chat is not handed to Codex's queue: %+v %+v", *queued, *sent)
+	}
+	if n := DeliverAnswers(ctx, frontend.cfg); n != 1 {
+		t.Fatalf("the Claude chat gets its answer through its own inbox")
+	}
+
+	// A Codex chat has no command to give a go-ahead with, so a code is refused.
+	asking.refused("ask", map[string]any{"to": "Frontend", "body": "x", "go_ahead": "0000000000000000"})
+	if last := asking.calls[len(asking.calls)-1]; last["reason"] != "invalid_go_ahead" || last["host"] != "codex" {
+		t.Fatalf("the refusal is recorded with its reason: %v", last)
+	}
+}
+
+// A Codex chat asking another Codex chat: the request goes through Codex's
+// queue, the answer is the other chat's final message, and it comes back
+// through the queue to the chat that asked. The chat that asks is not offered
+// to itself as a reviewer.
+func TestACodexChatAsksAnotherCodexChat(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	asking := connect(t, db, "codex", "thread-asking")
+	sent := asking.acceptQueue()
+	ctx := context.Background()
+	asking.store.Touch(ctx, asking.party, "/project", "desk-1", "Stop")
+	asking.store.Touch(ctx, store.Party{Host: "codex", Session: "thread-r"}, "/project", "desk-1", "Stop")
+
+	list := asking.refused("ask", map[string]any{"body": "question"})
+	if !strings.Contains(list, "codex:thread-r") || strings.Contains(list, "- codex:thread-asking") {
+		t.Fatalf("the list offers the other chat and not the asking chat itself:\n%s", list)
+	}
+	asking.refused("ask", map[string]any{"to": "codex:thread-asking", "body": "question"})
+
+	id := idIn(t, asking.ok("ask", map[string]any{"to": "codex:thread-r", "body": "What would you change?", "on_reply": "wake"}))
+	if len(*sent) != 1 || (*sent)[0].thread != "thread-r" || !strings.Contains((*sent)[0].message, "Review request from the Codex chat working in /project") {
+		t.Fatalf("the request goes to the other chat and says which editor it came from: %+v", *sent)
+	}
+	// The other chat's editor reports its final message as the answer.
+	if _, _, err := asking.store.StoreAnswer(ctx, id, store.Party{Host: "codex", Session: "thread-r"}, "Nothing."); err != nil {
+		t.Fatal(err)
+	}
+	if n := DeliverToCodex(ctx, asking.cfg); n != 1 || len(*sent) != 2 || (*sent)[1].thread != "thread-asking" || !strings.Contains((*sent)[1].message, "----------\nNothing.\n----------") {
+		t.Fatalf("the answer comes back through the queue to the chat that asked: %d handed over, %+v", n, *sent)
+	}
+	// If Codex refuses the message, it is tried again later and not lost.
+	second := idIn(t, asking.ok("ask", map[string]any{"to": "codex:thread-r", "body": "And the tests?", "on_reply": "wake"}))
+	asking.store.StoreAnswer(ctx, second, store.Party{Host: "codex", Session: "thread-r"}, "Fine.")
+	asking.queue = func(thread, message string) (string, error) { return "", errors.New("codex is busy") }
+	if n := DeliverToCodex(ctx, asking.cfg); n != 0 {
+		t.Fatalf("a refused hand-over is not counted as done")
+	}
+	if got, _ := asking.store.Get(ctx, second); got.Shown {
+		t.Fatalf("an answer that was not handed over is not marked as handed over")
+	}
+	if waiting := asking.ok("read", nil); !strings.Contains(waiting, "Fine.") {
+		t.Fatalf("and it can still be read:\n%s", waiting)
 	}
 }
 
@@ -1398,9 +1515,9 @@ func TestAHandoffToAnotherClaudeChat(t *testing.T) {
 	}
 	arrived := frontend.inbox[0]
 	for _, want := range []string{
-		"[dengon request " + handoff + "] Message from another Claude chat",
+		"[dengon request " + handoff + "] Message from another chat",
 		"The user did not type it.",
-		"From: the chat claude:aaaaaaaa-chat-backend, working in /work/backend on desk-1.",
+		"From: the Claude chat claude:aaaaaaaa-chat-backend, working in /work/backend on desk-1.",
 		"It was sent by that chat's agent.",
 		"Check stage 4 against the PHP backend.",
 		filepath.Join("snapshots", handoff, "01-contract.md"),
@@ -1677,7 +1794,7 @@ func TestTheReceivingChatCanLookAHandoffUpAgainInFull(t *testing.T) {
 
 	again := frontend.ok("read", map[string]any{"request_id": id})
 	for _, want := range []string{
-		"From: the chat claude:aaaaaaaa-chat-backend, working in /work/backend on desk-1.",
+		"From: the Claude chat claude:aaaaaaaa-chat-backend, working in /work/backend on desk-1.",
 		"Check stage 4.",
 		filepath.Join("snapshots", id, "01-contract.md"),
 		"sha256 ",
@@ -1841,7 +1958,7 @@ func TestAChatTakesTheNameTheUserGivesIt(t *testing.T) {
 	backend.ok("who", map[string]any{"call_me": "backend"})
 	backend.ok("ask", map[string]any{"to": "Frontend", "body": "And stage 6.", "on_reply": "none"})
 	DeliverRequests(ctx, frontend.cfg)
-	if got := frontend.inbox[len(frontend.inbox)-1]; !strings.Contains(got, `From: the chat "backend" (claude:aaaaaaaa-chat-backend)`) {
+	if got := frontend.inbox[len(frontend.inbox)-1]; !strings.Contains(got, `From: the Claude chat "backend" (claude:aaaaaaaa-chat-backend)`) {
 		t.Fatalf("the receiving chat is told the sender's name:\n%s", got)
 	}
 

@@ -88,7 +88,7 @@ type frozenFile struct {
 }
 
 // readFiles reads and hashes the files to review. Nothing is written yet.
-func (h *handlers) readFiles(paths []string) ([]frozenFile, error) {
+func (h *handlers) readFiles(project string, paths []string) ([]frozenFile, error) {
 	if len(paths) > maxFiles {
 		return nil, fmt.Errorf("At most %d files can be attached to one review, and %d were given.", maxFiles, len(paths))
 	}
@@ -100,7 +100,7 @@ func (h *handlers) readFiles(paths []string) ([]frozenFile, error) {
 		}
 		path := given
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(h.cfg.Project, path)
+			path = filepath.Join(project, path)
 		}
 		path = filepath.Clean(path)
 		info, err := os.Stat(path)
@@ -372,17 +372,57 @@ func DeliverRequests(ctx context.Context, cfg Config) int {
 	return posted
 }
 
+// DeliverToCodex hands to Codex's queue the answers that Codex chats asked to
+// be told about. A Codex chat has no server of its own watching for its
+// answers, so this is called by whichever process has just recorded an
+// answer, and now and then by every running server, for the ones that were
+// missed. It returns how many were handed over.
+//
+// An answer is claimed before it is handed over, so that two processes do not
+// both do it. Codex's queue accepts a message for a chat that is not open and
+// delivers it when the chat is opened.
+func DeliverToCodex(ctx context.Context, cfg Config) int {
+	if cfg.Queue == nil {
+		return 0
+	}
+	waiting, err := cfg.Store.AnsweredFor(ctx, "codex")
+	if err != nil {
+		return 0
+	}
+	h := &handlers{cfg: cfg}
+	handed := 0
+	for _, request := range waiting {
+		claimed, err := cfg.Store.ClaimPosting(ctx, request.ID, claimHold)
+		if err != nil || !claimed {
+			continue
+		}
+		copyPath, _ := h.saveCopy(request)
+		if _, err := cfg.Queue(ctx, request.Asker.Session, h.lateMessage(request, copyPath)); err != nil {
+			// The claim runs out by itself, after which this is tried again.
+			_ = cfg.Store.AddReceipt(ctx, request.Answer.ID, "post_failed", err.Error())
+			continue
+		}
+		if err := cfg.Store.MarkShown(ctx, request.ID, "codex queue"); err == nil {
+			handed++
+		}
+	}
+	return handed
+}
+
 // seenEvery is how often a running Claude chat's server reports the chat as
 // seen, so that other chats can list it and tell whether it is open.
 const seenEvery = time.Minute
 
-// RunDelivery serves this chat until ctx ends: it reports the chat as seen,
-// posts the requests addressed to it, and posts the answers it asked to be
-// told about. It is one cheap look at the local store per interval.
+// RunDelivery serves until ctx ends. For a Claude chat that can be posted
+// into, it reports the chat as seen, posts the requests addressed to it and
+// posts the answers it asked to be told about. For every server it hands
+// waiting answers to Codex chats. It is one cheap look at the local store per
+// interval.
 func RunDelivery(ctx context.Context, cfg Config, every time.Duration) {
 	h := &handlers{cfg: cfg}
+	receives := cfg.Host == "claude" && cfg.Post != nil
 	seen := func() {
-		if me, err := h.caller(nil); err == nil {
+		if me, err := h.caller(nil); err == nil && receives {
 			_ = cfg.Store.Touch(ctx, me, cfg.Project, cfg.Machine, "running")
 		}
 	}
@@ -397,6 +437,7 @@ func RunDelivery(ctx context.Context, cfg Config, every time.Duration) {
 		case <-ticker.C:
 			DeliverRequests(ctx, cfg)
 			DeliverAnswers(ctx, cfg)
+			DeliverToCodex(ctx, cfg)
 			if time.Since(lastSeen) >= seenEvery {
 				seen()
 				lastSeen = time.Now()

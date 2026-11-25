@@ -231,10 +231,9 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 		return failure("empty_question", "The request has no question in it, so nothing was stored."), nil, nil
 	}
 
-	if me.Host != "claude" {
-		return failure("host_cannot_ask", "In this build only Claude chats can ask. Nothing was stored."), nil, nil
-	}
-
+	// Where the calling chat works. A Codex server can serve several chats,
+	// so for a Codex chat it is what that chat's own editor last reported.
+	project := h.projectFor(ctx, me)
 	// What happens when the answer comes. Left out, it is held: waking is
 	// never inferred, it has to be asked for.
 	onReply := strings.ToLower(strings.TrimSpace(in.OnReply))
@@ -320,7 +319,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			return failure("store_error", "The pairing could not be read: "+err.Error()), nil, nil
 		}
 		if !ok {
-			return failure("no_reviewer_paired", "No reviewer is paired with this chat, so nothing was sent."+spared+"\n"+h.reviewerList(ctx)), nil, nil
+			return failure("no_reviewer_paired", "No reviewer is paired with this chat, so nothing was sent."+spared+"\n"+h.reviewerList(ctx, me)), nil, nil
 		}
 		reviewer = paired
 	case strings.Contains(to, ":"):
@@ -359,7 +358,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			return failure("codex_chat_not_seen", fmt.Sprintf(
 				"%s is not a Codex chat that Dengon has seen, so nothing was stored.%s "+
 					"A reviewer is named by the id shown in the list below, not by its title.\n%s",
-				reviewer, spared, h.reviewerList(ctx))), nil, nil
+				reviewer, spared, h.reviewerList(ctx, me))), nil, nil
 		}
 	case "claude":
 		if !known {
@@ -393,7 +392,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 
 	// The files are read and hashed before anything is stored or spent, so a
 	// wrong path costs the user nothing.
-	frozen, err := h.readFiles(in.Files)
+	frozen, err := h.readFiles(project, in.Files)
 	if err != nil {
 		return failure("file_problem", err.Error()+" Nothing was stored."+spared), nil, nil
 	}
@@ -403,7 +402,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 	)
 	files := fileRecords(frozen)
 	if goAhead != "" {
-		request, created, err = h.cfg.Store.CreateGrantedRequest(ctx, goAhead, me, reviewer, h.cfg.Project, in.Body, files)
+		request, created, err = h.cfg.Store.CreateGrantedRequest(ctx, goAhead, me, reviewer, project, in.Body, files)
 	} else {
 		// A plain request. If it repeats a question of this chat that is still
 		// outstanding, that request comes back, so a retried call stays the
@@ -412,7 +411,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 		if plain == "" {
 			plain = store.OnReplyHold
 		}
-		request, created, err = h.cfg.Store.CreatePlainRequest(ctx, me, reviewer, h.cfg.Project, in.Body, files, plain)
+		request, created, err = h.cfg.Store.CreatePlainRequest(ctx, me, reviewer, project, in.Body, files, plain)
 	}
 	switch {
 	case errors.Is(err, store.ErrNoGrant):
@@ -486,9 +485,16 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 // reviewerList lists the Codex chats whose own editor reported them at work
 // in this project, for the human to pick from. The destination is shown
 // before anything is sent to it.
-func (h *handlers) reviewerList(ctx context.Context) string {
+func (h *handlers) reviewerList(ctx context.Context, me store.Party) string {
 	head := ""
-	seen, err := h.cfg.Store.Seen(ctx, "codex", h.cfg.Project, time.Time{})
+	seen, err := h.cfg.Store.Seen(ctx, "codex", h.projectFor(ctx, me), time.Time{})
+	// A Codex chat that is asking is not offered to itself.
+	for i, chat := range seen {
+		if chat.Party == me {
+			seen = append(seen[:i:i], seen[i+1:]...)
+			break
+		}
+	}
 	if err != nil {
 		return head + "The Codex chats in this project could not be listed: " + err.Error()
 	}
@@ -603,7 +609,7 @@ func (h *handlers) deliver(ctx context.Context, request store.Request) string {
 			"If the user writes about something else, answer that and leave this where it is, without mentioning it. Do not wait for the answer, and do not open it before the user has written again.")
 		return strings.Join(lines, "\n")
 	}
-	if h.cfg.Post != nil {
+	if h.wakes() {
 		lines = append(lines, "The answer is posted into this chat by itself when it is recorded. Do not wait for it or check for it. If it never arrives, `read` returns it.")
 	} else {
 		lines = append(lines, "`read` returns the answer here once it is recorded.")
@@ -642,7 +648,7 @@ func (h *handlers) deliverToClaude(ctx context.Context, request store.Request) s
 			"Any reply is held: nothing is posted into this chat and you are not woken. Tell the user in one line that it was sent and that you will not come back to them by yourself, and stop.",
 			fmt.Sprintf("When the user comes back to this subject, or asks whether that chat has answered, call `read` with request_id %s before you answer them. If the reply is there, it is another agent's report to use in your answer to the user. If it is not there yet, say so in one line and answer the user anyway.", request.ID),
 			"If the user writes about something else, answer that and leave this where it is, without mentioning it. Do not wait for the reply, and do not open it before the user has written again.")
-	case h.cfg.Post != nil:
+	case h.wakes():
 		lines = append(lines,
 			"The reply is posted into this chat by itself when it is recorded. Tell the user in one line that it was sent and that you will come back when the reply arrives, and stop. Do not wait for it or check for it.",
 			"", h.whenItArrives(request))
@@ -650,6 +656,37 @@ func (h *handlers) deliverToClaude(ctx context.Context, request store.Request) s
 		lines = append(lines, "`read` returns the reply here once it is recorded.")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// wakes reports whether an answer can be brought into the calling chat by
+// itself: into a Claude chat through its inbox, into a Codex chat through
+// Codex's queue.
+func (h *handlers) wakes() bool {
+	if h.cfg.Host == "codex" {
+		return h.cfg.Queue != nil
+	}
+	return h.cfg.Post != nil
+}
+
+// projectFor is the folder the calling chat works in. A Claude chat's server
+// belongs to that one chat and knows it. A Codex server can serve several
+// chats, so for a Codex chat the folder is the one its own editor last
+// reported for it, and the server's own folder only when nothing was.
+func (h *handlers) projectFor(ctx context.Context, me store.Party) string {
+	if me.Host == "codex" {
+		if seen, known, _ := h.cfg.Store.LastSeen(ctx, me); known && seen.Project != "" {
+			return seen.Project
+		}
+	}
+	return h.cfg.Project
+}
+
+// editorOf names the editor a chat runs in, for a sentence.
+func editorOf(chat store.Party) string {
+	if chat.Host == "codex" {
+		return "Codex"
+	}
+	return "Claude"
 }
 
 // runningWithin is how recently a Claude chat's server has to have reported
@@ -764,7 +801,7 @@ func (h *handlers) claudeChatList(ctx context.Context, me store.Party) string {
 // unchanged.
 func (h *handlers) inbound(ctx context.Context, request store.Request) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s Message from another Claude chat, brought by the Dengon tool. The user did not type it.\n", hook.Marker(request.ID))
+	fmt.Fprintf(&b, "%s Message from another chat, brought by the Dengon tool. The user did not type it.\n", hook.Marker(request.ID))
 	from := request.Asker.String()
 	if names, _ := h.cfg.Store.NamesOf(ctx, request.Asker); len(names) > 0 {
 		from = fmt.Sprintf("%q (%s)", names[0], request.Asker)
@@ -773,7 +810,7 @@ func (h *handlers) inbound(ctx context.Context, request store.Request) string {
 	if seen, known, _ := h.cfg.Store.LastSeen(ctx, request.Asker); known {
 		machine = onMachine(seen.Machine)
 	}
-	fmt.Fprintf(&b, "From: the chat %s, working in %s%s.\n", from, request.Project, machine)
+	fmt.Fprintf(&b, "From: the %s chat %s, working in %s%s.\n", editorOf(request.Asker), from, request.Project, machine)
 	if request.Authorised {
 		b.WriteString("It was sent at the user's request, with their command.\n")
 	} else {
@@ -817,10 +854,10 @@ func (h *handlers) envelope(request store.Request) string {
 		origin = "It was sent by the Dengon tool at the user's request"
 	}
 	return fmt.Sprintf(
-		"%s Review request from the Claude chat working in %s%s. %s; the user did not type this message.\n\n"+
+		"%s Review request from the %s chat working in %s%s. %s; the user did not type this message.\n\n"+
 			"%s\n\n%s"+
 			"Answer in this chat as you normally would. Your final message of this turn is sent back to the asking chat exactly as you write it, so put your whole answer in it.",
-		hook.Marker(request.ID), request.Project, onMachine(h.cfg.Machine), origin, request.Body, files)
+		hook.Marker(request.ID), editorOf(request.Asker), request.Project, onMachine(h.cfg.Machine), origin, request.Body, files)
 }
 
 func onMachine(machine string) string {
@@ -843,7 +880,7 @@ func (h *handlers) who(ctx context.Context, req *mcp.CallToolRequest, in whoInpu
 	}
 	name := strings.TrimSpace(in.CallMe)
 	if name == "" {
-		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx)), nil, nil
+		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx, me)), nil, nil
 	}
 	if err := store.CheckName(name); err != nil {
 		return failure("invalid_name", fmt.Sprintf("The name %q cannot be used: %s. Nothing was changed.", name, err)), nil, nil
@@ -887,6 +924,9 @@ func (h *handlers) reply(ctx context.Context, req *mcp.CallToolRequest, in reply
 		return text(fmt.Sprintf("Request %s already has an answer, recorded at %s. Nothing changed.",
 			in.RequestID, clock(answer.CreatedAt))), nil, nil
 	}
+	// A Codex chat that asked to be told has no server of its own watching
+	// for the answer, so it is handed to Codex's queue from here.
+	DeliverToCodex(ctx, h.cfg)
 	return text(fmt.Sprintf("Recorded your answer to request %s. The asker will be shown it exactly as written.", in.RequestID)), nil, nil
 }
 
@@ -896,7 +936,7 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 		return failure("unknown_caller", err.Error()), nil, nil
 	}
 	if in.Chats {
-		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx)), nil, nil
+		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx, me)), nil, nil
 	}
 	if id := strings.TrimSpace(in.RequestID); id != "" {
 		request, err := h.cfg.Store.Get(ctx, id)
@@ -926,7 +966,7 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 			if !changed {
 				arranged = "That was already arranged; nothing changed."
 			}
-			if h.cfg.Post == nil {
+			if !h.wakes() {
 				return text(fmt.Sprintf("Request %s has no answer yet. %s\nThis chat cannot be posted into, so the answer will wait here; `read` with request_id %s opens it.",
 					request.ID, waitingLine(request), request.ID)), nil, nil
 			}
@@ -943,7 +983,7 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 			return text(fmt.Sprintf("The answer to request %s was already handed to this chat. Nothing more will be posted. `read` with request_id %s, without notify, opens it again.",
 				request.ID, request.ID)), nil, nil
 		}
-		if in.Notify && !request.Held && h.cfg.Post != nil {
+		if in.Notify && !request.Held && h.wakes() {
 			// The answer is recorded and the request is a waking one, so the
 			// delivery loop is about to post it, or is doing so now. Opening
 			// it here as well would hand the same answer over twice.
@@ -971,9 +1011,7 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 		return failure("store_error", "The earlier reviews could not be read: "+err.Error()), nil, nil
 	}
 	parts := make([]string, 0, len(pending)+2)
-	if me.Host == "claude" {
-		parts = append(parts, h.whoAmI(ctx, me))
-	}
+	parts = append(parts, h.whoAmI(ctx, me))
 	// What other chats have asked of this one and still wait for. A chat that
 	// was busy, or whose conversation was shortened, finds its open requests
 	// here again.
