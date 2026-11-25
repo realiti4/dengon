@@ -1,0 +1,12 @@
+# Build output
+/bin/
+/dist/
+/dengon
+/dengon.exe
+
+# Editor settings that belong to one machine
+.claude/
+.mcp.json
+
+# Private working notes, kept in a repository of their own
+/notes/
