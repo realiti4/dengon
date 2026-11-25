@@ -1,0 +1,159 @@
+{{define "page"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dengon</title>
+<style>
+:root {
+  --ground: #f7f6f3; --card: #ffffff; --ink: #1d1c1a; --soft: #6b6862; --line: #e3e0d9;
+  --done: #2f6f4f; --wait: #8a6d1f; --look: #a23a2c; --mark: #eef3ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ground: #17171a; --card: #202024; --ink: #ecebe7; --soft: #a09d96; --line: #313136;
+    --done: #7fc39c; --wait: #d9b862; --look: #e58b7b; --mark: #26302a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; margin-bottom: 20px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--soft); margin: 30px 0 10px; font-weight: 600; }
+.sub { color: var(--soft); font-size: 13px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.chats { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+.chat { padding: 12px 14px; }
+.chat .name { font-weight: 600; overflow-wrap: anywhere; }
+.chat .line { color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-right: 6px; }
+.dot.on { background: var(--done); }
+.tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--soft); white-space: nowrap; }
+.tag.done { color: var(--done); border-color: var(--done); }
+.tag.wait { color: var(--wait); border-color: var(--wait); }
+.tag.look { color: var(--look); border-color: var(--look); }
+details.msg { border-bottom: 1px solid var(--line); }
+details.msg:last-child { border-bottom: 0; }
+details.msg > summary { list-style: none; cursor: pointer; padding: 11px 14px; display: grid; grid-template-columns: 74px 1fr; gap: 4px 12px; }
+details.msg > summary::-webkit-details-marker { display: none; }
+details.msg[open] > summary { background: var(--mark); border-radius: 10px 10px 0 0; }
+.when { color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
+.route { font-weight: 600; overflow-wrap: anywhere; }
+.route .arrow { color: var(--soft); font-weight: 400; padding: 0 4px; }
+.first { color: var(--soft); overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.inside { padding: 4px 14px 16px 100px; }
+.inside h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--soft); margin: 14px 0 4px; font-weight: 600; }
+pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--ground); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-height: 420px; overflow: auto; }
+ul.steps { margin: 0; padding: 0; list-style: none; font-size: 13px; color: var(--soft); }
+ul.steps li span { font-variant-numeric: tabular-nums; margin-right: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--soft); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+td.n { text-align: right; font-variant-numeric: tabular-nums; }
+.empty { padding: 14px; color: var(--soft); }
+@media (max-width: 620px) {
+  details.msg > summary { grid-template-columns: 1fr; }
+  .inside { padding-left: 14px; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Dengon</h1>
+  <span class="sub">what this computer has recorded{{if .Machine}} · {{.Machine}}{{end}} · it only shows, it changes nothing</span>
+</header>
+<div id="view">{{template "view" .}}</div>
+</main>
+<script>
+// Keeps the page current without closing what the reader has opened.
+(function () {
+  var view = document.getElementById("view");
+  function refresh() {
+    var open = {};
+    view.querySelectorAll("details[open]").forEach(function (d) { open[d.id] = true; });
+    fetch("view", { cache: "no-store" }).then(function (r) { return r.ok ? r.text() : null; }).then(function (html) {
+      if (html === null) return;
+      var holder = document.createElement("div");
+      holder.innerHTML = html;
+      holder.querySelectorAll("details").forEach(function (d) { if (open[d.id]) d.setAttribute("open", ""); });
+      // Leave the page alone while text in it is selected.
+      if (String(window.getSelection())) return;
+      var scroll = {};
+      view.querySelectorAll("details[open] pre").forEach(function (p, i) { scroll[i] = p.scrollTop; });
+      view.replaceChildren.apply(view, Array.from(holder.childNodes));
+      view.querySelectorAll("details[open] pre").forEach(function (p, i) { if (scroll[i]) p.scrollTop = scroll[i]; });
+    }).catch(function () {});
+  }
+  setInterval(refresh, 4000);
+})();
+</script>
+</body>
+</html>{{end}}
+
+{{define "view"}}
+<h2>Chats</h2>
+{{if .Chats}}
+<div class="chats">
+  {{range .Chats}}
+  <div class="card chat">
+    <div class="name"><span class="dot{{if .Running}} on{{end}}"></span>{{.Label}}</div>
+    {{if and .Name .Title}}<div class="line">“{{.Title}}” on its tab</div>{{end}}
+    <div class="line">{{.Editor}} · {{.Project}}{{if .Machine}} · {{.Machine}}{{end}}</div>
+    <div class="line">{{.State}}{{if not .Name}} · not named{{end}}</div>
+  </div>
+  {{end}}
+</div>
+{{else}}
+<div class="card empty">No chat has been seen yet. A chat appears once it has been opened, or reloaded, after Dengon was installed.</div>
+{{end}}
+{{if .Older}}<p class="sub">{{.Older}} Claude chats that were not seen running lately and have neither a name nor a title are not shown.</p>{{end}}
+
+<h2>Messages</h2>
+{{if .Messages}}
+<div class="card">
+  {{range .Messages}}
+  <details class="msg" id="m-{{.ID}}">
+    <summary>
+      <div class="when">{{.When}}</div>
+      <div>
+        <div class="route">{{.From}}<span class="arrow">→</span>{{.To}}</div>
+        <div class="first">{{.FirstLine}}</div>
+        <div class="tags"><span class="tag {{.Tone}}">{{.Status}}</span><span class="tag">{{.Kind}}</span>{{if .Files}}<span class="tag">{{len .Files}} file{{if gt (len .Files) 1}}s{{end}}</span>{{end}}</div>
+      </div>
+    </summary>
+    <div class="inside">
+      <h3>Message</h3>
+      <pre>{{.Body}}</pre>
+      {{if .Files}}<h3>Files, as frozen when it was sent</h3>
+      <ul class="steps">{{range .Files}}<li>{{.Path}} <span>· revision {{.Revision}}</span></li>{{end}}</ul>{{end}}
+      {{if .Answer}}<h3>Answer from {{.Answer.From}}, {{.Answer.When}}</h3>
+      <pre>{{.Answer.Body}}</pre>{{end}}
+      <h3>What was recorded</h3>
+      <ul class="steps">{{range .Steps}}<li><span>{{.When}}</span>{{.What}}</li>{{end}}</ul>
+      <p class="sub">request {{.ID}}</p>
+    </div>
+  </details>
+  {{end}}
+</div>
+{{else}}
+<div class="card empty">No message has been sent yet.</div>
+{{end}}
+
+<h2>Where the tool said no, last seven days</h2>
+{{if not .CallsRecorded}}
+<div class="card empty">Nothing is recorded yet. The record starts once a chat has used the tool with this version.</div>
+{{else if .Refusals}}
+<div class="card">
+  <table>
+    <tr><th>Reason</th><th>Tool</th><th>Project</th><th style="text-align:right">Times</th></tr>
+    {{range .Refusals}}<tr><td>{{.Reason}}</td><td>{{.Tool}}</td><td>{{.Project}}</td><td class="n">{{.Count}}</td></tr>{{end}}
+  </table>
+</div>
+<p class="sub">Out of {{.Calls}} calls. Only the kind of refusal is recorded, never what was written.</p>
+{{else}}
+<div class="card empty">The tool refused nothing in {{.Calls}} calls.</div>
+{{end}}
+<p class="sub">As of {{.Now}}. The page keeps itself current.</p>
+{{end}}

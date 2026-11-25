@@ -4,6 +4,7 @@
 //	dengon mcp --host claude|codex   run the MCP server an agent chat starts
 //	dengon hook codex                handle one editor hook event (JSON on standard input)
 //	dengon grant                     record the human's go-ahead (run by the review commands)
+//	dengon ui                           open a window on the chats and messages recorded here
 //	dengon pair                      show which reviewer each chat uses, and the chats seen
 //	dengon list                      show recent review requests
 //	dengon version
@@ -11,17 +12,22 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +39,7 @@ import (
 	"github.com/realiti4/dengon/internal/server"
 	"github.com/realiti4/dengon/internal/setup"
 	"github.com/realiti4/dengon/internal/store"
+	"github.com/realiti4/dengon/internal/ui"
 )
 
 const version = "0.1.0"
@@ -46,7 +53,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("missing command: setup, pair, list or version")
+		return errors.New("missing command: setup, ui, pair, list or version")
 	}
 	switch args[0] {
 	case "mcp":
@@ -59,13 +66,15 @@ func run(args []string) error {
 		return runHook(args[1:])
 	case "setup":
 		return runSetup(args[1:])
+	case "ui":
+		return runUI(args[1:])
 	case "pair":
 		return runPair(args[1:])
 	case "version", "--version":
 		fmt.Println(version + buildIdentity())
 		return nil
 	}
-	return fmt.Errorf("unknown command %q: expected setup, pair, list or version", args[0])
+	return fmt.Errorf("unknown command %q: expected setup, ui, pair, list or version", args[0])
 }
 
 // buildIdentity says which commit the program was built from, so an installed
@@ -284,6 +293,61 @@ func runGrant(args []string) error {
 	// it, so a different question asked meanwhile cannot take it by accident.
 	fmt.Printf("Dengon: the user authorised one review from this chat. Go-ahead code: %s. It is valid for %d minutes and for one request.\n",
 		grant.ID, int(store.GrantLifetime.Minutes()))
+	return nil
+}
+
+// runUI serves the window on what this computer has recorded, to this
+// computer only, until it is interrupted.
+//
+// The address has a part that is made up anew each time. The page shows the
+// text of messages, and a web page elsewhere must not be able to guess where
+// to ask this computer's browser for it.
+func runUI(args []string) error {
+	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
+	port := flags.Int("port", 0, "the port to serve on (default: any free one)")
+	db := flags.String("db", "", "database file (default ~/.dengon/dengon.db)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	dbPath := *db
+	if dbPath == "" {
+		var err error
+		if dbPath, err = defaultDB(); err != nil {
+			return err
+		}
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	secret := make([]byte, 12)
+	if _, err := rand.Read(secret); err != nil {
+		return err
+	}
+	cfg := ui.Config{Store: st, Machine: machineName(), DataDir: filepath.Dir(dbPath), Token: hex.EncodeToString(secret), Titles: codex.Titles}
+	if home, err := os.UserHomeDir(); err == nil {
+		config := claude.ConfigDir(os.Getenv, home)
+		cfg.ClaudeTitle = func(project, session string) string { return claude.Title(config, project, session) }
+	}
+	// Loopback only: the page is for this computer and nobody else.
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Dengon's window is open at:\n\n  http://%s/%s/\n\n"+
+		"Open that address in a browser on this computer. It shows the chats and messages recorded here and changes nothing.\n"+
+		"The address works until this command is stopped (Ctrl-C), and is different each time.\n", listener.Addr(), cfg.Token)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	server := &http.Server{Handler: ui.Handler(cfg), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
 	return nil
 }
 

@@ -859,6 +859,33 @@ ORDER BY a.created_ms DESC, a.id DESC LIMIT 1`,
 	return found[0], true, nil
 }
 
+// Receipt is one recorded step in a message's delivery.
+type Receipt struct {
+	State  string
+	Detail string
+	At     time.Time
+}
+
+// Receipts returns the steps recorded for one message, oldest first.
+func (s *Store) Receipts(ctx context.Context, messageID string) ([]Receipt, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT state, detail, at_ms FROM receipts WHERE message_id = ? ORDER BY at_ms, rowid`, messageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Receipt
+	for rows.Next() {
+		var r Receipt
+		var ms int64
+		if err := rows.Scan(&r.State, &r.Detail, &ms); err != nil {
+			return nil, err
+		}
+		r.At = time.UnixMilli(ms)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // LastReceiptAt returns when a message last reached the given state.
 func (s *Store) LastReceiptAt(ctx context.Context, messageID, state string) (time.Time, bool, error) {
 	var ms sql.NullInt64
