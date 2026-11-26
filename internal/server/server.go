@@ -171,8 +171,8 @@ func knownOnReply(value string) string {
 type handlers struct{ cfg Config }
 
 type askInput struct {
-	To    string   `json:"to,omitempty" jsonschema:"the destination: the name the user uses for a chat, for example Frontend, or a chat id written as host:session. Leave it out to use the reviewer this chat is paired with. A Claude chat can be addressed only once the user has chosen it and given it a name."`
-	Name  string   `json:"name,omitempty" jsonschema:"only together with a chat id in to, after the user chose that chat from a list: what the user calls it. The name is remembered and can be used as to from then on. Do not invent one; use the user's word."`
+	To    string   `json:"to,omitempty" jsonschema:"the destination: the name of a chat exactly as the list of chats shows it, for example Frontend, or a chat id written as host:session. If it is not plain which chat the user means, call who first: it lists the chats with their names and titles. Leave it out to use the reviewer this chat is paired with."`
+	Name  string   `json:"name,omitempty" jsonschema:"only together with a chat id in to: what the user called that chat, in their own word. The name is remembered and can be used as to from then on. Do not invent one."`
 	Body  string   `json:"body" jsonschema:"the question, written so it can be understood without this conversation. If the user gave the question in their own words, put it first and unchanged, after 'The user asks: '. Then, under 'Context, written by the asking agent:', say what it is about and where the files are. Describe; do not argue for your own position."`
 	Files []string `json:"files,omitempty" jsonschema:"paths of the files to review; each is frozen as it is now and the reviewer reads the frozen copy"`
 	// GoAhead and OnReply are optional so that a chat which still holds the
@@ -319,7 +319,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			return failure("store_error", "The pairing could not be read: "+err.Error()), nil, nil
 		}
 		if !ok {
-			return failure("no_reviewer_paired", "No reviewer is paired with this chat, so nothing was sent."+spared+"\n"+h.reviewerList(ctx, me)), nil, nil
+			return failure("no_reviewer_paired", "No reviewer is paired with this chat, so nothing was sent."+spared+"\n"+h.chatList(ctx, me)), nil, nil
 		}
 		reviewer = paired
 	case strings.Contains(to, ":"):
@@ -333,12 +333,8 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 		}
 		if !known {
 			return failure("unknown_name", fmt.Sprintf(
-				"No chat is called %q yet, so nothing was sent.%s\n"+
-					"The simplest way, and the one to offer the user first: they go to the chat they mean and tell it \"you are %s\". That chat then takes the name, and they ask again here. "+
-					"An id means nothing to the user; they know a chat by the title on its tab.\n"+
-					"The other way is to choose from the chats below, offered to the user by their titles where one is shown:\n%s\n"+
-					"If the user chooses from this list, call `ask` again with `to` set to the full id of their choice and `name` set to %q. Do not choose for them, and do not ask them to recognise a chat by its id.",
-				to, spared, to, h.claudeChatList(ctx, me), to)), nil, nil
+				"No chat is called %q, so nothing was sent.%s A name is found only when it is given exactly as the chat has it.\n%s",
+				to, spared, h.chatList(ctx, me))), nil, nil
 		}
 		reviewer, byName = chat, to
 	}
@@ -357,13 +353,13 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 		if named && !known {
 			return failure("codex_chat_not_seen", fmt.Sprintf(
 				"%s is not a Codex chat that Dengon has seen, so nothing was stored.%s "+
-					"A reviewer is named by the id shown in the list below, not by its title.\n%s",
-				reviewer, spared, h.reviewerList(ctx, me))), nil, nil
+					"A Codex chat is addressed by its name or by the id shown in the list below, not by its title.\n%s",
+				reviewer, spared, h.chatList(ctx, me))), nil, nil
 		}
 	case "claude":
 		if !known {
 			return failure("claude_chat_not_seen", fmt.Sprintf("%s is not a Claude chat that Dengon has seen, so nothing was stored.%s\n%s",
-				reviewer, spared, h.claudeChatList(ctx, me))), nil, nil
+				reviewer, spared, h.chatList(ctx, me))), nil, nil
 		}
 		// A message makes the receiving agent start work in another project.
 		// That is acceptable for a chat the user has picked out and named, and
@@ -375,10 +371,10 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			}
 			if len(names) == 0 {
 				return failure("claude_chat_not_named", fmt.Sprintf(
-					"The user has not given %s a name yet, so nothing was sent.%s A Claude chat becomes a destination only when the user has chosen it. "+
-						"The simplest way: the user tells that chat \"you are <name>\", and you then send to that name. "+
-						"Or show the user the list below, ask which chat they mean and what they call it, and call `ask` again with `to` set to its id and `name` set to that name.\n%s",
-					reviewer, spared, h.claudeChatList(ctx, me))), nil, nil
+					"The user has not given %s a name yet, so nothing was sent.%s A Claude chat becomes a destination only once it has a name. "+
+						"If the user's words fit this chat and no other, call `ask` again with `to` set to its id and `name` set to what the user called it. If you are not sure it is the chat they mean, ask them. "+
+						"The user can also name it there, by telling that chat \"you are <name>\".\n%s",
+					reviewer, spared, h.chatList(ctx, me))), nil, nil
 			}
 		}
 	default:
@@ -482,44 +478,6 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 	return text(h.deliver(ctx, request) + nameNote), nil, nil
 }
 
-// reviewerList lists the Codex chats whose own editor reported them at work
-// in this project, for the human to pick from. The destination is shown
-// before anything is sent to it.
-func (h *handlers) reviewerList(ctx context.Context, me store.Party) string {
-	head := ""
-	seen, err := h.cfg.Store.Seen(ctx, "codex", h.projectFor(ctx, me), time.Time{})
-	// A Codex chat that is asking is not offered to itself.
-	for i, chat := range seen {
-		if chat.Party == me {
-			seen = append(seen[:i:i], seen[i+1:]...)
-			break
-		}
-	}
-	if err != nil {
-		return head + "The Codex chats in this project could not be listed: " + err.Error()
-	}
-	if len(seen) == 0 {
-		return head + "No Codex chat has been seen in this project yet. A chat is seen when it has a turn, not when it is merely open. " +
-			"Ask the user to send any message in the Codex chat they want as reviewer, then to ask again."
-	}
-	older := 0
-	if len(seen) > listedChats {
-		seen, older = seen[:listedChats], len(seen)-listedChats
-	}
-	titles := h.titles(ctx, seen...)
-	lines := []string{head + "Codex chats seen in this project, most recently seen first:"}
-	for _, chat := range seen {
-		lines = append(lines, "- "+chat.Party.String()+"\n"+describeChat(chat, titles[chat.Party.Session], "  "))
-	}
-	if older > 0 {
-		lines = append(lines, fmt.Sprintf("%d chats seen longer ago are not shown.", older))
-	}
-	lines = append(lines, "A chat is listed once it has had a turn since Dengon was installed; being open is not enough. If the chat the user means is missing, they send any message in it and ask again.")
-	lines = append(lines, "Show the user this list and ask which chat should review. For each chat give its title first, then its project, computer and time, as above. "+
-		"Then call `ask` again with `to` set to the full id of their choice, the part after the dash on its first line. Do not choose for them.")
-	return strings.Join(lines, "\n")
-}
-
 // titles looks up the titles of some Codex chats. A missing title is normal.
 func (h *handlers) titles(ctx context.Context, chats ...store.Presence) map[string]string {
 	if h.cfg.Titles == nil || len(chats) == 0 {
@@ -532,23 +490,6 @@ func (h *handlers) titles(ctx context.Context, chats ...store.Presence) map[stri
 	return h.cfg.Titles(ctx, threads)
 }
 
-// describeChat says what a person needs to recognise a chat, most telling
-// part first: its title, then the project and the computer it runs on and
-// when it was last seen, then the full path. "Last seen" is when the chat's
-// editor last reported it; the chat may have been closed since.
-func describeChat(chat store.Presence, title, indent string) string {
-	if title == "" {
-		title = "(no title)"
-	}
-	where := filepath.Base(chat.Project)
-	if chat.Machine != "" {
-		where += " · " + chat.Machine
-	}
-	return indent + title + "\n" +
-		indent + where + " · last seen " + clock(chat.LastSeen) + "\n" +
-		indent + chat.Project
-}
-
 // deliver queues a stored request for its reviewer and reports exactly what
 // happened. "Queued" means Codex accepted the message, not that the reviewer
 // has it.
@@ -556,13 +497,7 @@ func (h *handlers) deliver(ctx context.Context, request store.Request) string {
 	if request.Reviewer.Host == "claude" {
 		return h.deliverToClaude(ctx, request)
 	}
-	destination := request.Reviewer.String()
-	if seen, known, _ := h.cfg.Store.LastSeen(ctx, request.Reviewer); known {
-		if title := h.titles(ctx, seen)[request.Reviewer.Session]; title != "" {
-			destination = fmt.Sprintf("the Codex chat %q (%s)", title, request.Reviewer)
-		}
-	}
-	stored := fmt.Sprintf("Request %s is stored for %s.", request.ID, destination)
+	stored := fmt.Sprintf("Request %s is stored for %s.", request.ID, h.describeParty(ctx, request.Reviewer))
 	if h.cfg.Queue == nil {
 		return stored + "\nIt has not been sent: this server was started without a way to deliver."
 	}
@@ -592,6 +527,7 @@ func (h *handlers) deliver(ctx context.Context, request store.Request) string {
 	}
 	lines := []string{
 		stored,
+		toldWhere,
 		"It is queued: Codex accepted it. That does not yet mean the reviewer has it.",
 	}
 	seen, known, _ := h.cfg.Store.LastSeen(ctx, request.Reviewer)
@@ -635,6 +571,7 @@ func (h *handlers) deliverToClaude(ctx context.Context, request store.Request) s
 	}
 	lines := []string{
 		stored,
+		toldWhere,
 		"That chat's own Dengon posts it into the chat, within a second or two if the chat is open. Posting gives no acknowledgement; `read` with request_id " + request.ID + " shows how far it got.",
 	}
 	if seen, known, _ := h.cfg.Store.LastSeen(ctx, request.Reviewer); known && time.Since(seen.LastSeen) > runningWithin {
@@ -713,87 +650,19 @@ func (h *handlers) describeParty(ctx context.Context, chat store.Party) string {
 		label = fmt.Sprintf("%s %q", kind, names[0])
 	}
 	where, title := "", ""
-	if seen, known, _ := h.cfg.Store.LastSeen(ctx, chat); known && seen.Project != "" {
-		where = ", working in " + seen.Project + onMachine(seen.Machine)
-		if t := h.claudeTitle(chat, seen.Project); t != "" {
+	if seen, known, _ := h.cfg.Store.LastSeen(ctx, chat); known {
+		if seen.Project != "" {
+			where = ", working in " + seen.Project + onMachine(seen.Machine)
+		}
+		t := h.claudeTitle(chat, seen.Project)
+		if chat.Host == "codex" {
+			t = h.titles(ctx, seen)[chat.Session]
+		}
+		if t != "" {
 			title = fmt.Sprintf(", %q on its tab", t)
 		}
 	}
 	return fmt.Sprintf("%s (%s%s%s)", label, chat, where, title)
-}
-
-// claudeChatList lists the Claude chats Dengon has seen on this computer,
-// other than the one asking, for the human to pick from. A Claude chat has no
-// title the tool may read, so each is described by the user's name for it if
-// it has one, its project, the computer and when it last reported.
-func (h *handlers) claudeChatList(ctx context.Context, me store.Party) string {
-	seen, err := h.cfg.Store.Seen(ctx, "claude", "", time.Time{})
-	if err != nil {
-		return "The Claude chats could not be listed: " + err.Error()
-	}
-	lines := []string{"Claude chats on this computer that were seen running in the last three minutes or that the user has named, most recently seen first:"}
-	shown, older, closed := 0, 0, 0
-	for _, chat := range seen {
-		if chat.Party == me {
-			continue
-		}
-		names, _ := h.cfg.Store.NamesOf(ctx, chat.Party)
-		open := time.Since(chat.LastSeen) <= runningWithin
-		// A chat that is not running and has no name offers a person nothing
-		// to know it by: no title, no name, only an id and a time. It is
-		// counted and not listed.
-		if !open && len(names) == 0 {
-			closed++
-			continue
-		}
-		if shown == listedChats {
-			older++
-			continue
-		}
-		shown++
-		called := "not named yet"
-		if len(names) > 0 {
-			called = "called " + strings.Join(names, ", ")
-		}
-		// What the user sees on the chat's tab, where it can be found. It
-		// is the best thing to know a chat by, and it is only shown.
-		if title := h.claudeTitle(chat.Party, chat.Project); title != "" {
-			called = fmt.Sprintf("%q on its tab, %s", title, called)
-		}
-		state := "last seen running " + clock(chat.LastSeen)
-		if open {
-			state = "seen running in the last three minutes"
-		}
-		where := chat.Project
-		if chat.Machine != "" {
-			where += " on " + chat.Machine
-		}
-		entry := fmt.Sprintf("- %s, %s, in %s\n  id %s", called, state, where, chat.Party)
-		// A chat that has been written to before is also known by that.
-		// It is the latest request between the two, whichever of them sent
-		// it. It says nothing about who spoke last, since a reply is not a
-		// request, nor about whether the request arrived.
-		if last, found, _ := h.cfg.Store.LastExchange(ctx, me, chat.Party); found {
-			direction := "from this chat to it"
-			if last.Asker == chat.Party {
-				direction = "from it to this chat"
-			}
-			entry += fmt.Sprintf("\n  latest request between the two, %s, %s: %s", direction, clock(last.CreatedAt), firstLine(last.Body))
-		}
-		lines = append(lines, entry)
-	}
-	if shown == 0 {
-		lines = []string{"No other Claude chat was seen running on this computer in the last three minutes, and none has a name. A chat runs once it has been used, or reloaded, after Dengon was installed; a tab that is merely open does not."}
-	}
-	if older > 0 {
-		lines = append(lines, fmt.Sprintf("%d more are not shown.", older))
-	}
-	if closed > 0 {
-		lines = append(lines, fmt.Sprintf("%d chats that were not seen running lately and have no name are not listed. A tab can be open without its chat running. To use such a chat, the user gives it a name there.", closed))
-	}
-	lines = append(lines, "A chat has a name only once the user has given it one. Where a title is shown, it is the one on the chat's tab, which is how the user knows the chat; offer chats to the user by title, never by id. "+
-		"A title is not an address: to send to a chat it needs a name. The user names a chat by telling that chat \"you are <name>\", or by choosing it here.")
-	return strings.Join(lines, "\n")
 }
 
 // inbound is the message posted into a Claude chat for a request addressed
@@ -880,7 +749,7 @@ func (h *handlers) who(ctx context.Context, req *mcp.CallToolRequest, in whoInpu
 	}
 	name := strings.TrimSpace(in.CallMe)
 	if name == "" {
-		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx, me)), nil, nil
+		return text(h.whoAmI(ctx, me) + "\n\n" + h.chatList(ctx, me)), nil, nil
 	}
 	if err := store.CheckName(name); err != nil {
 		return failure("invalid_name", fmt.Sprintf("The name %q cannot be used: %s. Nothing was changed.", name, err)), nil, nil
@@ -936,7 +805,7 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 		return failure("unknown_caller", err.Error()), nil, nil
 	}
 	if in.Chats {
-		return text(h.whoAmI(ctx, me) + "\n\n" + h.claudeChatList(ctx, me) + "\n\n" + h.reviewerList(ctx, me)), nil, nil
+		return text(h.whoAmI(ctx, me) + "\n\n" + h.chatList(ctx, me)), nil, nil
 	}
 	if id := strings.TrimSpace(in.RequestID); id != "" {
 		request, err := h.cfg.Store.Get(ctx, id)

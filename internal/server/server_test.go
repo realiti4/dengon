@@ -492,7 +492,7 @@ func TestAskWithoutAPairShowsTheChatsAndSpendsNothing(t *testing.T) {
 	asker.authorise()
 
 	none := asker.refused("ask", map[string]any{"body": "question"})
-	if !strings.Contains(none, "No Codex chat has been seen") {
+	if !strings.Contains(none, "No other chat is known yet") || !strings.Contains(none, "a tab that is merely open is not seen") {
 		t.Fatalf("with no chats seen, say so:\n%s", none)
 	}
 
@@ -504,22 +504,29 @@ func TestAskWithoutAPairShowsTheChatsAndSpendsNothing(t *testing.T) {
 	if newer < 0 || older < 0 || newer > older || strings.Contains(list, "thread-elsewhere") {
 		t.Fatalf("want this project's chats, most recently used first, and no others:\n%s", list)
 	}
-	if !strings.Contains(list, "Do not choose for them") {
-		t.Fatalf("the choice must be handed to the user:\n%s", list)
+	// Two chats fit "the reviewer" here, so the agent is to ask; it would
+	// send without asking only where the user's words fit one chat alone.
+	for _, want := range []string{"If their words fit one chat and no other, send to it without asking", "If they fit two or more, or none, ask the user", "never by id"} {
+		if !strings.Contains(list, want) {
+			t.Fatalf("the list must say who decides, lacking %q:\n%s", want, list)
+		}
 	}
-	// Each chat is described so that a person can recognise it. A chat with no
-	// title is still listed, by project, computer, time and path.
-	if !strings.Contains(list, "  (no title)\n  project · desk-1 · last seen ") || !strings.Contains(list, "\n  /project") {
-		t.Fatalf("each chat must be described by project, computer, time and path:\n%s", list)
+	// Each chat is described so that it can be recognised. A chat with no
+	// name and no title is still listed, by editor and time, under its project.
+	if !strings.Contains(list, "In this project (project):\n- no name · Codex chat · last seen ") || !strings.Contains(list, "\n  id codex:thread-newer") {
+		t.Fatalf("each chat must be described by what is known of it:\n%s", list)
 	}
-	// With titles known, the title comes first, and the full id stays the address.
+	if !strings.Contains(list, "1 chat is not listed") {
+		t.Fatalf("a Codex chat of another project with no name is counted, not listed:\n%s", list)
+	}
+	// With titles known, the title is shown, and the full id stays the address.
 	asker.titles = map[string]string{"thread-newer": "Roadmap review", "thread-older": "Roadmap review"}
 	titled := asker.refused("ask", map[string]any{"body": "question"})
-	entry := "- codex:thread-newer\n  Roadmap review\n  project · desk-1 · last seen "
+	entry := "- no name · Codex chat · \"Roadmap review\" on its tab · last seen "
 	if !strings.Contains(titled, entry) || strings.Count(titled, "Roadmap review") != 2 {
-		t.Fatalf("the title must come first under the full id, and two chats may share a title:\n%s", titled)
+		t.Fatalf("the title must be shown, and two chats may share a title:\n%s", titled)
 	}
-	if !strings.Contains(titled, "full id") {
+	if !strings.Contains(titled, "or its id if it has no name") {
 		t.Fatalf("the agent must be told to send to the id, not the title:\n%s", titled)
 	}
 	if len(*sent) != 0 {
@@ -536,8 +543,113 @@ func TestAskWithoutAPairShowsTheChatsAndSpendsNothing(t *testing.T) {
 	if len(*sent) != 1 || (*sent)[0].thread != "thread-newer" {
 		t.Fatalf("after the choice the request goes to the chosen chat, got %+v", *sent)
 	}
-	if !strings.Contains(report, `the Codex chat "Roadmap review" (codex:thread-newer)`) {
-		t.Fatalf("the report must name the destination by title and id:\n%s", report)
+	if !strings.Contains(report, `the Codex chat (codex:thread-newer, working in /project on desk-1, "Roadmap review" on its tab)`) || !strings.Contains(report, "tell the user which chat it went to") {
+		t.Fatalf("the report must name the destination by title and id, and have the user told:\n%s", report)
+	}
+}
+
+// A person names a chat one way and refers to it another: "the ticket 204
+// session" for a chat called "ticket 204 reviewer". The tool does not guess
+// from words that are close. It shows every chat with all it is known by, so
+// that the asking agent can see which one the user means: both editors in one
+// list, names and titles together, this project's chats first. And the report
+// of a send says which chat it went to.
+func TestOneListShowsEveryChatByNameAndTitle(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	asker := connectIn(t, db, "claude", "aaaaaaaa-chat-worker", "/work/shop")
+	reviewer := connectIn(t, db, "codex", "thread-204", "/work/shop")
+	sent := asker.acceptQueue()
+	ctx := context.Background()
+	touch := func(chat store.Party, project string) {
+		t.Helper()
+		if err := asker.store.Touch(ctx, chat, project, "desk-1", "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch(asker.party, "/work/shop")
+	touch(reviewer.party, "/work/shop")
+	beside := store.Party{Host: "claude", Session: "bbbbbbbb-chat-beside"}
+	billing := store.Party{Host: "claude", Session: "cccccccc-chat-billing"}
+	touch(beside, "/work/shop")
+	touch(billing, "/work/billing")
+	touch(store.Party{Host: "codex", Session: "thread-elsewhere"}, "/work/billing")
+	// The billing chat ran last week and the user named it then.
+	asker.store.Exec(ctx, `UPDATE presence SET last_seen_ms = last_seen_ms - ? WHERE session = ?`, 7*24*3600*1000, billing.Session)
+	asker.store.SetName(ctx, "Billing", billing)
+	asker.titles = map[string]string{"thread-204": "Review the export fix"}
+	asker.tabTitles = map[string]string{beside.Session: "Ticket 204 export page"}
+
+	// The user names the Codex chat in that chat, in their own words.
+	if text := reviewer.ok("who", map[string]any{"call_me": "ticket 204 reviewer"}); !strings.Contains(text, `now called "ticket 204 reviewer"`) {
+		t.Fatalf("a Codex chat takes the name it is told:\n%s", text)
+	}
+
+	// The list the asking agent works from.
+	list := asker.ok("who", nil)
+	for _, want := range []string{
+		"In this project (shop):",
+		`- "ticket 204 reviewer" · Codex chat · "Review the export fix" on its tab · last seen `,
+		"\n  id codex:thread-204",
+		`- no name · Claude chat · "Ticket 204 export page" on its tab · seen running in the last three minutes` + "\n  id claude:bbbbbbbb-chat-beside",
+		"In other projects:",
+		`- "Billing" · Claude chat · in /work/billing · last seen running `,
+		"1 chat is not listed",
+		"If their words fit one chat and no other, send to it without asking",
+	} {
+		if !strings.Contains(list, want) {
+			t.Fatalf("the list lacks %q:\n%s", want, list)
+		}
+	}
+	here, other := strings.Index(list, "In this project (shop):"), strings.Index(list, "In other projects:")
+	if named, unnamed, far := strings.Index(list, "codex:thread-204"), strings.Index(list, "bbbbbbbb-chat-beside"), strings.Index(list, "cccccccc-chat-billing"); !(here < named && here < unnamed && named < other && unnamed < other && other < far) {
+		t.Fatalf("this project's chats come first, then the others:\n%s", list)
+	}
+	if strings.Contains(list, "thread-elsewhere") || strings.Contains(list, "id claude:aaaaaaaa-chat-worker") {
+		t.Fatalf("an unnamed Codex chat of another project, and the asking chat itself, are not listed:\n%s", list)
+	}
+	if same := asker.ok("read", map[string]any{"chats": true}); same != list {
+		t.Fatalf("both ways of listing the chats give the one list:\n%s", same)
+	}
+
+	// Part of a name finds nothing, and nothing is sent: the tool does not
+	// choose between chats. But the refusal carries the same list, so the
+	// agent sees the chat it was looking for.
+	missed := asker.refused("ask", map[string]any{"to": "ticket 204", "body": "Look at the fix before it is pushed."})
+	for _, want := range []string{`No chat is called "ticket 204", so nothing was sent`, `- "ticket 204 reviewer" · Codex chat · "Review the export fix" on its tab`} {
+		if !strings.Contains(missed, want) {
+			t.Fatalf("the refusal lacks %q:\n%s", want, missed)
+		}
+	}
+	if requests, _, _ := asker.store.Counts(ctx); requests != 0 || len(*sent) != 0 {
+		t.Fatalf("a name that is only close sends nothing: %d stored, %d sent", requests, len(*sent))
+	}
+
+	// With the name as the list shows it, in any case of its letters, it goes there, and the report says where.
+	report := asker.ok("ask", map[string]any{"to": "Ticket 204 Reviewer", "body": "Look at the fix before it is pushed."})
+	if len(*sent) != 1 || (*sent)[0].thread != "thread-204" {
+		t.Fatalf("the request goes to the chat of that name, got %+v", *sent)
+	}
+	for _, want := range []string{`is stored for the Codex chat "ticket 204 reviewer" (codex:thread-204, working in /work/shop on desk-1, "Review the export fix" on its tab)`, "In your reply, tell the user which chat it went to, by its name or its title."} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("the report lacks %q:\n%s", want, report)
+		}
+	}
+
+	// The chat it reviews with is marked from then on, and a chat with two
+	// names shows both.
+	asker.store.SetName(ctx, "204", reviewer.party)
+	if after := asker.ok("who", nil); !strings.Contains(after, `- "ticket 204 reviewer", "204" · Codex chat · "Review the export fix" on its tab · last seen `) || !strings.Contains(after, "· this chat's reviewer\n  id codex:thread-204") {
+		t.Fatalf("a chat is shown with all its names, and the reviewer is marked:\n%s", after)
+	}
+	// A reviewer is shown wherever it works and whether or not it has a
+	// name: it is where a question that names no chat goes.
+	asker.store.SetPair(ctx, asker.party, store.Party{Host: "codex", Session: "thread-elsewhere"})
+	if moved := asker.ok("who", nil); !strings.Contains(moved, "- no name · Codex chat · in /work/billing · last seen ") || !strings.Contains(moved, "· this chat's reviewer\n  id codex:thread-elsewhere") || strings.Contains(moved, "not listed") {
+		t.Fatalf("this chat's reviewer is listed although it has no name and works elsewhere:\n%s", moved)
+	}
+	// The other side sees the asking chat the same way, as a chat of its project.
+	if theirs := reviewer.ok("who", nil); !strings.Contains(theirs, "In this project (shop):") || !strings.Contains(theirs, "id claude:aaaaaaaa-chat-worker") || strings.Contains(theirs, "id codex:thread-204") {
+		t.Fatalf("a Codex chat gets the same list, without itself:\n%s", theirs)
 	}
 }
 
@@ -586,7 +698,7 @@ func TestAClaudeChatIsADestinationOnlyOnceTheUserNamedIt(t *testing.T) {
 	}
 	asker.store.Touch(ctx, store.Party{Host: "claude", Session: "another-chat"}, "/work/frontend", "desk-1", "running")
 	unnamed := asker.refused("ask", map[string]any{"to": "claude:another-chat", "body": "question", "go_ahead": code})
-	if !strings.Contains(unnamed, "has not given claude:another-chat a name yet") || !strings.Contains(unnamed, "only when the user has chosen it") {
+	if !strings.Contains(unnamed, "has not given claude:another-chat a name yet") || !strings.Contains(unnamed, "only once it has a name") || !strings.Contains(unnamed, "`name` set to what the user called it") {
 		t.Fatalf("a chat the user has not named must be refused:\n%s", unnamed)
 	}
 	if text := asker.refused("ask", map[string]any{"to": "claude:claude-chat-1", "body": "question"}); !strings.Contains(text, "cannot send to itself") {
@@ -1480,7 +1592,7 @@ func TestAHandoffToAnotherClaudeChat(t *testing.T) {
 
 	// "Send this to Frontend": nobody is known by that name yet.
 	list := backend.refused("ask", map[string]any{"to": "Frontend", "body": "The contract, v0.7."})
-	for _, want := range []string{`No chat is called "Frontend" yet`, `tell it "you are Frontend"`, "- not named yet, seen running in the last three minutes, in /work/frontend on desk-1\n  id claude:bbbbbbbb-chat-frontend", "Do not choose for them", "do not ask them to recognise a chat by its id", "offered to the user by their titles where one is shown", "`name` set to \"Frontend\""} {
+	for _, want := range []string{`No chat is called "Frontend", so nothing was sent`, "only when it is given exactly", "In other projects:\n- no name · Claude chat · in /work/frontend · seen running in the last three minutes\n  id claude:bbbbbbbb-chat-frontend", "If their words fit one chat and no other, send to it without asking", "a Claude chat without a name also needs `name`", "never by id", `tells it "you are <name>"`} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("the list lacks %q:\n%s", want, list)
 		}
@@ -1681,9 +1793,9 @@ func TestANameMovesOnlyWhereTheUserSaysIt(t *testing.T) {
 	// name, and that is all a person has to go by.
 	chats := backend.ok("read", map[string]any{"chats": true})
 	for _, want := range []string{"This chat has no name yet for other chats", "Its id is claude:aaaaaaaa-chat-backend",
-		"- called Frontend, seen running in the last three minutes, in /work/frontend on desk-1\n  id claude:bbbbbbbb-chat-frontend",
-		"- not named yet, seen running in the last three minutes, in /work/frontend on desk-1\n  id claude:cccccccc-chat-frontend-2",
-		"A title is not an address"} {
+		"- \"Frontend\" · Claude chat · in /work/frontend · seen running in the last three minutes\n  id claude:bbbbbbbb-chat-frontend",
+		"- no name · Claude chat · in /work/frontend · seen running in the last three minutes\n  id claude:cccccccc-chat-frontend-2",
+		"A chat's names, in quotes, are what the user called it"} {
 		if !strings.Contains(chats, want) {
 			t.Fatalf("the list of chats lacks %q:\n%s", want, chats)
 		}
@@ -1891,7 +2003,7 @@ func TestAChatLastUsedDaysAgoIsStillOffered(t *testing.T) {
 	if review < 0 || test < 0 || test > review {
 		t.Fatalf("both chats are offered, the more recent first, however long ago the other was used:\n%s", list)
 	}
-	if !strings.Contains(list, "Project review venue") || !strings.Contains(list, "being open is not enough") || !strings.Contains(list, "they send any message in it") {
+	if !strings.Contains(list, "Project review venue") || !strings.Contains(list, "A chat that should be here and is not") || !strings.Contains(list, "sends any message in it") {
 		t.Fatalf("the list names the chat by its title and says what makes a chat appear:\n%s", list)
 	}
 	if strings.Contains(list, "last day") {
@@ -1903,7 +2015,7 @@ func TestAChatLastUsedDaysAgoIsStillOffered(t *testing.T) {
 		asker.store.Touch(ctx, store.Party{Host: "codex", Session: fmt.Sprintf("thread-extra-%02d", i)}, "/project", "desk-1", "Stop")
 	}
 	long := asker.refused("ask", map[string]any{"body": "question"})
-	if strings.Count(long, "\n- codex:") != listedChats || !strings.Contains(long, "5 chats seen longer ago are not shown") {
+	if strings.Count(long, "\n  id codex:") != listedChats || !strings.Contains(long, "5 more chats without a name, seen longer ago, are not shown") {
 		t.Fatalf("the list shows the %d most recent and says how many are left out:\n%s", listedChats, long)
 	}
 	// Named by its id, a chat that is not shown can still be asked.
@@ -1922,11 +2034,15 @@ func TestAChatLastUsedDaysAgoIsStillOffered(t *testing.T) {
 	}
 	asker.store.SetName(ctx, "Billing", old)
 	chats := asker.refused("ask", map[string]any{"to": "Frontend", "body": "x"})
-	if !strings.Contains(chats, "- called Billing, last seen running ") || !strings.Contains(chats, "id claude:dddddddd-old-chat") || strings.Contains(chats, "last day") {
+	if !strings.Contains(chats, "- \"Billing\" · Claude chat · in /work/frontend · last seen running ") || !strings.Contains(chats, "id claude:dddddddd-old-chat") || strings.Contains(chats, "last day") {
 		t.Fatalf("a named Claude chat that last ran days ago is still offered:\n%s", chats)
 	}
-	if strings.Contains(chats, "eeeeeeee-nameless") || !strings.Contains(chats, "1 chats that were not seen running lately and have no name are not listed") {
+	if strings.Contains(chats, "eeeeeeee-nameless") || !strings.Contains(chats, "1 chat is not listed, having no name and either not seen running lately") {
 		t.Fatalf("a chat that is not running and has no name is counted, not listed:\n%s", chats)
+	}
+	// The chat this one reviews with is marked as that.
+	if !strings.Contains(chats, "· this chat's reviewer\n  id codex:thread-review") {
+		t.Fatalf("this chat's reviewer is shown and marked:\n%s", chats)
 	}
 }
 
@@ -1991,17 +2107,17 @@ func TestChatsAreOfferedByTheTitleOnTheirTab(t *testing.T) {
 
 	list := backend.refused("ask", map[string]any{"to": "Frontend", "body": "Check stage 5."})
 	for _, want := range []string{
-		`- "Checkout redesign, stage 2" on its tab, not named yet, seen running in the last three minutes, in /work/frontend on desk-1` + "\n  id claude:bbbbbbbb-chat-frontend",
-		`- "Upgrade handoff" on its tab, not named yet`,
-		"offer chats to the user by title, never by id",
-		"A title is not an address",
+		`- no name · Claude chat · "Checkout redesign, stage 2" on its tab · in /work/frontend · seen running in the last three minutes` + "\n  id claude:bbbbbbbb-chat-frontend",
+		`- no name · Claude chat · "Upgrade handoff" on its tab`,
+		"offering the chats by name and title, never by id",
+		"the title is what its tab shows",
 	} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("the list lacks %q:\n%s", want, list)
 		}
 	}
 	// A title is not an address: sending to it finds nobody, and sends nothing.
-	if text := backend.refused("ask", map[string]any{"to": "Upgrade handoff", "body": "x"}); !strings.Contains(text, `No chat is called "Upgrade handoff" yet`) {
+	if text := backend.refused("ask", map[string]any{"to": "Upgrade handoff", "body": "x"}); !strings.Contains(text, `No chat is called "Upgrade handoff", so nothing was sent`) {
 		t.Fatalf("a title must not work as a destination:\n%s", text)
 	}
 	if requests, _, _ := backend.store.Counts(ctx); requests != 0 {
@@ -2015,7 +2131,7 @@ func TestChatsAreOfferedByTheTitleOnTheirTab(t *testing.T) {
 	}
 	// From now on the list also says what was last exchanged with that chat.
 	again := backend.ok("who", nil)
-	if !strings.Contains(again, `- "Checkout redesign, stage 2" on its tab, called Frontend,`) || !strings.Contains(again, "latest request between the two, from this chat to it, ") || !strings.Contains(again, ": Check stage 5 of the contract.") {
+	if !strings.Contains(again, `- "Frontend" · Claude chat · "Checkout redesign, stage 2" on its tab ·`) || !strings.Contains(again, "latest request between the two, from this chat to it, ") || !strings.Contains(again, ": Check stage 5 of the contract.") {
 		t.Fatalf("a chat written to before is shown with what was last said:\n%s", again)
 	}
 	if strings.Contains(again, "More detail below") {
@@ -2036,7 +2152,7 @@ func TestChatsAreOfferedByTheTitleOnTheirTab(t *testing.T) {
 	}
 	// With no title to be had, the list is what it was.
 	backend.tabTitles = nil
-	if plain := backend.ok("who", nil); strings.Contains(plain, "on its tab") || !strings.Contains(plain, "- called Frontend, seen running") {
+	if plain := backend.ok("who", nil); strings.Contains(plain, "on its tab") || !strings.Contains(plain, `- "Frontend" · Claude chat · in /work/frontend · seen running`) {
 		t.Fatalf("without titles the list falls back to name, state and folder:\n%s", plain)
 	}
 }
