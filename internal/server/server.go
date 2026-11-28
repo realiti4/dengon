@@ -76,17 +76,39 @@ const listedChats = 10
 // stays short however many reviews a chat has made.
 const recentlyShownLimit = 3
 
+// instructions is what the server says of itself when a chat starts. An
+// editor shows a new chat the names of a server's tools and these lines, and
+// fetches a tool's own description only when the agent goes looking for it.
+// Without them a chat sees four names and nothing that says another agent's
+// opinion, or a handoff, is their business.
+//
+// They say what the tools are for and no more. How a thing is done is in each
+// tool's description and in what the tools answer, and the rules are kept by
+// the tools themselves. The one thing said beyond that is where the tools are
+// not meant: a handoff that the user names as a file is that file.
+func instructions(host string) string {
+	uses := "Use its tools when the user asks for another agent's opinion or review, sends or hands work to another chat or another project, or asks what is waiting or whether another chat has answered"
+	if host == "claude" {
+		uses += ", or wants to pick up a handoff that another chat left for this project"
+	}
+	return "Dengon carries messages and handoffs between this chat and the user's other agent chats on this computer, in Claude Code and in Codex. " +
+		uses + ". A handoff that the user names as a file or a path is that file, not a Dengon message.\n" +
+		"The tools: `ask` sends a question, a handoff or a note; `read` shows what is waiting, picks up a handoff and opens an answer; `reply` answers a message another chat sent here; `who` lists the chats and gives this chat a name when the user says what to call it."
+}
+
 // New builds the MCP server. The tool names are final: a running chat does not
 // pick up renamed tools until it reconnects.
 func New(cfg Config) *mcp.Server {
 	h := &handlers{cfg: cfg}
-	s := mcp.NewServer(&mcp.Implementation{Name: "dengon", Version: cfg.Version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "dengon", Version: cfg.Version}, &mcp.ServerOptions{Instructions: instructions(cfg.Host)})
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ask",
 		Description: "Send a question or a message to another agent's chat: the reviewer chat this chat is paired with, or a chat the user names, such as another project's Claude chat. Use it when the user asks for the other agent's view, or asks you to send or hand something over to it. The request is recorded before it is sent, and the call returns at once without waiting for the answer.",
 	}, traced(h, "ask", h.ask, func(in askInput) map[string]any {
 		to := "the paired reviewer"
 		switch {
+		case isFolderPath(strings.TrimSpace(in.To)):
+			to = "a folder"
 		case strings.Contains(in.To, ":"):
 			to = "a chat id"
 		case strings.TrimSpace(in.To) != "":
@@ -103,7 +125,7 @@ func New(cfg Config) *mcp.Server {
 	}))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read",
-		Description: "Without a request id: show what is waiting for this chat, which works after the chat was closed and resumed. Held answers are listed, not opened. With a request id: open that one answer, or, with notify, have it posted into this chat when it comes. With chats: list the chats Dengon has seen and the names the user gave them. It also shows what waits for the project folder this chat works in, and with take it takes one such message for this chat.",
+		Description: "Find messages and replies for this chat, and list or pick up handoffs that another chat left for the project folder this chat works in. Without a request id: show what is waiting for this chat, which works after the chat was closed and resumed. Held answers are listed, not opened. With a request id: open that one answer, or, with notify, have it posted into this chat when it comes. With chats: list the chats Dengon has seen and the names the user gave them. It also shows what waits for the project folder this chat works in, and with take it takes one such message for this chat.",
 	}, traced(h, "read", h.read, func(in readInput) map[string]any {
 		return map[string]any{"by_id": in.RequestID != "", "notify": in.Notify, "chats": in.Chats, "take": in.Take, "take_over": in.TakeOver, "withdraw": in.Withdraw}
 	}))

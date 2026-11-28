@@ -2300,6 +2300,9 @@ func TestAHandoffLeftForAProjectFolder(t *testing.T) {
 	// Sent: it waits, and no chat is given it, though one runs in that folder.
 	report := sender.ok("ask", map[string]any{"to": folder, "body": "Run the backtest for stage 2.\nThe plan is attached.", "files": []string{plan}, "on_reply": "wake"})
 	id := idIn(t, report)
+	if last := sender.calls[len(sender.calls)-1]; last["to"] != "a folder" || last["refused"] != false {
+		t.Fatalf("the record of the call says that it went to a folder, and not which: %+v", last)
+	}
 	for _, want := range []string{
 		"is stored for the project folder " + where,
 		"the tool gives it to no chat",
@@ -2541,6 +2544,50 @@ func TestAnUnansweredRequestIsMentionedWhenTheChatSendsAgain(t *testing.T) {
 	quiet.ok("ask", map[string]any{"to": "codex:thread-r", "body": "One.", "on_reply": "wake"})
 	if text := quiet.ok("ask", map[string]any{"body": "Two.", "on_reply": "wake"}); strings.Contains(text, "Earlier requests") {
 		t.Fatalf("a request sent a moment ago is not overdue:\n%s", text)
+	}
+}
+
+// A new chat is shown the names of the tools and what the server says of
+// itself, and nothing else until the agent goes looking. So the server says
+// what it is for, in a few lines: without that, a user who asks to pick up a
+// handoff has the agent searching the project for a file. It also says where
+// it is not meant. And the tool that picks a handoff up says so at the start
+// of its description, which is the part a search reads.
+func TestTheServerSaysWhatItIsFor(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	claude := connect(t, db, "claude", "claude-chat-1")
+	codex := connect(t, db, "codex", "thread-1")
+
+	said := claude.session.InitializeResult().Instructions
+	for _, want := range []string{
+		"Dengon carries messages and handoffs between this chat and the user's other agent chats",
+		"another agent's opinion or review",
+		"hands work to another chat or another project",
+		"what is waiting or whether another chat has answered",
+		"pick up a handoff that another chat left for this project",
+		"A handoff that the user names as a file or a path is that file, not a Dengon message.",
+		"`ask`", "`read`", "`reply`", "`who`",
+	} {
+		if !strings.Contains(said, want) {
+			t.Fatalf("what the server says of itself lacks %q:\n%s", want, said)
+		}
+	}
+	if len(said) > 1200 {
+		t.Fatalf("it is meant to be a few lines, and an editor cuts what is long: %d characters", len(said))
+	}
+	// A Codex chat cannot pick up what was left for a folder, so it is not told that it can.
+	if theirs := codex.session.InitializeResult().Instructions; !strings.Contains(theirs, "another agent's opinion or review") || strings.Contains(theirs, "pick up a handoff that another chat left") {
+		t.Fatalf("a Codex chat is told what it can do and no more:\n%s", theirs)
+	}
+
+	tools, err := claude.session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name == "read" && !strings.HasPrefix(tool.Description, "Find messages and replies for this chat, and list or pick up handoffs") {
+			t.Fatalf("the description of read must open with what a search would look for:\n%s", tool.Description)
+		}
 	}
 }
 
