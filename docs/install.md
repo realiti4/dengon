@@ -64,7 +64,7 @@ Every file it changes is backed up first. If one of the two editors is not insta
 Two things are then yours:
 
 - Reload your editor windows, or open new chats.
-- If you use Codex: run `codex`, type `/hooks`, and trust the three Dengon hooks. Codex asks a person for this.
+- If you use Codex: run `codex`, type `/hooks`, and trust the three Dengon hooks. Codex asks a person for this. The hooks are how Dengon learns that a question reached a Codex chat, and how it gets the answer; without them nothing comes back from Codex.
 
 ## Upgrade
 
