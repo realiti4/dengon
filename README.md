@@ -85,18 +85,6 @@ A direct download with checksums, `go install`, upgrading and removing are on th
 
 Dengon is one small program. Your editors start it when a chat opens, and nothing of its own runs in the background.
 
-```mermaid
-sequenceDiagram
-    participant A as Claude Code chat
-    participant D as Dengon
-    participant B as Codex chat
-    A->>D: ask Codex what it thinks of this plan
-    Note over D: stores the question and a copy of the files
-    D->>B: the question
-    B->>D: its answer
-    D->>A: the answer, word for word
-```
-
 - **Every chat gets four tools.** Claude Code and Codex start Dengon as a tool server (MCP) for each chat. Your agent uses `ask`, `read`, `reply` and `who` when your words call for them.
 - **One local store.** A message is written to `~/.dengon` before anything is sent. A chat that was closed finds its answers when it is opened again.
 - **Each editor's own door.** A message enters a Codex chat through Codex's own queue, and three hooks tell Dengon that it arrived and what the answer was. A message enters a Claude Code chat through that chat's own inbox.
