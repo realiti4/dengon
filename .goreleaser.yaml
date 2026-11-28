@@ -31,10 +31,27 @@ archives:
 checksum:
   name_template: checksums.txt
 
-# The release is made as a draft, so that it can be looked at before anyone
-# else sees it; publishing it is one click on its page.
-release:
-  draft: true
+# The recipe for Homebrew, written into the tap on each release. The program
+# is not signed with an Apple certificate, so on macOS the mark that a file
+# came from the internet is taken off after installing; otherwise macOS would
+# refuse to run it.
+homebrew_casks:
+  - name: dengon
+    binaries:
+      - dengon
+    homepage: https://github.com/realiti4/dengon
+    description: Get a second opinion from another coding agent or hand work to another project
+    caveats: "Run `dengon setup` to connect it to Claude Code and Codex, and again after each upgrade."
+    repository:
+      owner: realiti4
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/dengon"]
+          end
 
 changelog:
   disable: true

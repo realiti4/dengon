@@ -1,7 +1,8 @@
 name: release
 
 # A version tag, such as v0.1.0, builds the release: the program for each
-# system, a list of checksums, and a draft release on GitHub that holds them.
+# system, a list of checksums, the release on GitHub that holds them, and the
+# recipe for Homebrew in the tap.
 on:
   push:
     tags: ["v*"]
@@ -29,6 +30,8 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # May write to the tap repository, and to nothing else.
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       # A signed statement of which commit and which run of this workflow
       # produced each file. GitHub offers it to public repositories.
       - uses: actions/attest-build-provenance@v2
