@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="docs/assets/logo.png" alt="Dengon: two cans joined by a string" width="140">
-</p>
-
-<h1 align="center">Dengon</h1>
+<h1 align="center">
+  <img src="docs/assets/logo.png" alt="Dengon" width="440">
+</h1>
 
 <p align="center">
   <b>Ask Codex for a second opinion or hand work to another project, right from the chat you're already in.</b>
