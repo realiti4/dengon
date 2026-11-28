@@ -121,7 +121,7 @@ func New(cfg Config) *mcp.Server {
 			to = "a name"
 		}
 		return map[string]any{"to": to, "body_length": len(in.Body), "files": len(in.Files), "on_reply": knownOnReply(in.OnReply),
-			"go_ahead": in.GoAhead != "", "gives_name": in.Name != "", "start": in.Start, "names_model": in.Model != "", "names_effort": in.Effort != ""}
+			"go_ahead": in.GoAhead != "", "gives_name": in.Name != "", "start": in.Start, "names_model": in.Model != "", "names_effort": in.Effort != "", "worktree": in.Worktree}
 	}))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "reply",
@@ -213,6 +213,9 @@ type askInput struct {
 	Start  bool   `json:"start,omitempty" jsonschema:"only with the full path of a project folder in to, and only when the user asks for a session to be started there: start a Claude Code session in that folder, in the background, that takes this message, does the work and replies. The user has to have allowed that folder for it; if they have not, nothing is sent and you are given the command to show them."`
 	Model  string `json:"model,omitempty" jsonschema:"only with start: the model the user named for the started session, for example opus or sonnet. Leave it out unless the user named one."`
 	Effort string `json:"effort,omitempty" jsonschema:"only with start: the effort the user named for the started session: low, medium, high, xhigh or max. Leave it out unless the user named one."`
+	// Worktree is left out for the usual case, in which a started session
+	// works on the project's files like a chat the user opened there.
+	Worktree bool `json:"worktree,omitempty" jsonschema:"only with start, and only when the user asks for the started session to work apart from the project's files, for example 'in its own worktree' or 'on a separate branch': the session then makes its edits in a git worktree of its own. Left out, it works on the project's files directly, like a chat the user opened there."`
 }
 
 type whoInput struct {

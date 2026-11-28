@@ -73,7 +73,7 @@ func TestASessionIsStartedForAHandoff(t *testing.T) {
 	}
 	started := sender.starts[0]
 	name := "handoff from shop (" + id + ")"
-	if started.Folder != where || started.Name != name || started.Model != "opus" || started.Effort != "high" || started.Mode != "auto" ||
+	if started.Folder != where || started.Name != name || started.Model != "opus" || started.Effort != "high" || started.Mode != "auto" || started.Worktree ||
 		strings.Join(started.AllowedTools, ",") != "mcp__dengon__read,mcp__dengon__reply" {
 		t.Fatalf("the session was started with %+v", started)
 	}
@@ -92,7 +92,7 @@ func TestASessionIsStartedForAHandoff(t *testing.T) {
 		"is stored for the project folder "+where,
 		`A Claude session was started in that folder for it, in the background: it is named "`+name+`" (id 5e55aa01), with the model opus, high effort, the permission mode auto.`,
 		"That it was started is all that is known so far",
-		"unless the project's settings turn that off",
+		"It works on the project's files directly, as a chat opened in that folder does.\n",
 		"in the session history, under its name",
 		"`claude attach 5e55aa01` opens it and `claude stop 5e55aa01` stops it",
 		"Tell the user in one line that a session was started in that folder for it, and under which name, and that you will come back when the reply arrives")
@@ -396,6 +396,61 @@ func TestTheLimitOnStartedSessions(t *testing.T) {
 	gone, _, _ := sender.store.LaunchOf(ctx, idOfAsk(t, second, map[string]any{"to": folder, "body": "Task C.", "start": true}))
 	if gone.Live != store.LiveGone {
 		t.Fatalf("a session Claude Code no longer lists is recorded as gone: %+v", gone)
+	}
+}
+
+// A started session works on the project's files, as the chat the user would
+// have opened there does. It works in a git worktree of its own only when
+// that is asked for. When other sessions are at work in the folder at that
+// moment, the sender is told, since they share the files.
+func TestWhereAStartedSessionWorks(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	folder := t.TempDir()
+	where := canonical(folder)
+	sender := connectIn(t, db, "claude", "aaaaaaaa-chat-shop", folder)
+	allow(t, sender, folder, "")
+	sender.sessions = []claude.Session{
+		{SessionID: sender.party.Session, Kind: claude.Interactive, Status: "busy", Folder: folder, Name: "the sender itself"},
+		{SessionID: "bbbbbbbb-1", Kind: claude.Interactive, Status: "idle", Folder: folder, Name: "open, doing nothing"},
+		{SessionID: "cccccccc-1", Kind: claude.Interactive, Status: "busy", Folder: "/work/elsewhere", Name: "at work in another project"},
+	}
+
+	// Nobody else is at work there: nothing is said about other sessions.
+	report := sender.ok("ask", map[string]any{"to": folder, "body": "Task A.", "start": true})
+	if sender.starts[0].Worktree {
+		t.Fatal("left to itself, a started session works on the project's files")
+	}
+	has(t, "the report", report, "It works on the project's files directly, as a chat opened in that folder does.\n")
+	if strings.Contains(report, "at work in that folder right now") || strings.Contains(report, "worktree of its own under") {
+		t.Fatalf("with nobody else at work there, nothing is said of other sessions or of a worktree:\n%s", report)
+	}
+
+	// A chat is at work in that folder, and so is the session just started.
+	sender.sessions = append(sender.sessions, claude.Session{SessionID: "dddddddd-1", Kind: claude.Interactive, Status: "busy", Folder: where, Name: "Stage 1 backtest"})
+	report = sender.ok("ask", map[string]any{"to": folder, "body": "Task B.", "start": true})
+	has(t, "the report beside sessions at work", report,
+		`It works on the project's files directly, as a chat opened in that folder does. 2 other Claude sessions are at work in that folder right now, among them "handoff from `,
+		`"Stage 1 backtest", on the same files. Say so to the user in the same line. A session started with `+"`worktree`"+` set keeps to a git worktree of its own instead.`)
+
+	// Asked for: a worktree of its own. The others are then no concern.
+	report = sender.ok("ask", map[string]any{"to": folder, "body": "Task C.", "start": true, "worktree": true})
+	if !sender.starts[2].Worktree {
+		t.Fatal("asked for, the session is started to work in a worktree of its own")
+	}
+	has(t, "the report of a session that works apart", report,
+		"It makes its edits in a git worktree of its own under `.claude/worktrees/` in that project, on a branch, and leaves the project's files as they are.",
+		"commit its work there and, when the repository has a remote, push that branch", "Its reply says where its changes are.")
+	if strings.Contains(report, "at work in that folder right now") || strings.Contains(report, "on the project's files directly") {
+		t.Fatalf("a session that works apart shares no files:\n%s", report)
+	}
+	if last := sender.calls[len(sender.calls)-1]; last["worktree"] != true || last["start"] != true {
+		t.Fatalf("the record of the call: %+v", last)
+	}
+
+	// It says how a started session works, so it needs a start.
+	sender.refused("ask", map[string]any{"to": folder, "body": "Task D.", "worktree": true})
+	if last := sender.calls[len(sender.calls)-1]; last["reason"] != "start_options_without_start" {
+		t.Fatalf("the record of the refusal: %+v", last)
 	}
 }
 

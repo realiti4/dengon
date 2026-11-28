@@ -34,6 +34,13 @@ import (
 //     session is told which request to take, and taking is the one step only
 //     one chat can win; so the message arrives once, whoever takes it.
 //
+// A started session stands in for the chat the user would have opened in
+// that folder, so it works as that chat would: on the project's files, with
+// what is uncommitted and untracked there, and asking before it commits.
+// Claude Code's own way for a background session, a git worktree of its own
+// in which it commits and pushes a branch by itself, is used when the user
+// asks for the session to work apart.
+//
 // The allowance says that sessions may be started in a folder. It does not
 // say who asked for each one: like every plain request, a start is the
 // sending agent's, normally because the user asked for it.
@@ -54,6 +61,11 @@ var (
 type startWish struct {
 	model, effort string
 	allowance     store.Allowance
+	// worktree: the session is to work in a git worktree of its own.
+	worktree bool
+	// beside names the other Claude sessions at work in the folder at this
+	// moment; a session without a name is an empty entry.
+	beside []string
 }
 
 const withoutStart = "Without `start` the message waits in the folder until a chat there picks it up."
@@ -64,8 +76,8 @@ const withoutStart = "Without `start` the message waits in the folder until a ch
 func (h *handlers) wishToStart(ctx context.Context, me, to store.Party, in askInput, files []store.File, spared string) (*startWish, *mcp.CallToolResult) {
 	model, effort := strings.TrimSpace(in.Model), strings.ToLower(strings.TrimSpace(in.Effort))
 	if !in.Start {
-		if model != "" || effort != "" {
-			return nil, failure("start_options_without_start", "`model` and `effort` say how a started session runs, and this call does not ask for one to be started. Nothing was stored."+spared+" Leave them out, or set `start`.")
+		if model != "" || effort != "" || in.Worktree {
+			return nil, failure("start_options_without_start", "`model`, `effort` and `worktree` say how a started session runs, and this call does not ask for one to be started. Nothing was stored."+spared+" Leave them out, or set `start`.")
 		}
 		return nil, nil
 	}
@@ -109,12 +121,21 @@ func (h *handlers) wishToStart(ctx context.Context, me, to store.Party, in askIn
 		}
 	}
 	h.refreshLaunches(ctx, sessions)
+	wish := &startWish{model: model, effort: effort, allowance: allowance, worktree: in.Worktree}
+	// Which other sessions are at work in that folder right now. A session
+	// started on the project's files shares them with those.
+	for _, session := range sessions {
+		atWork := session.Status == "busy" || (session.Kind == claude.Background && session.State == "working")
+		if atWork && session.SessionID != me.Session && session.Folder != "" && canonical(session.Folder) == folder {
+			wish.beside = append(wish.beside, session.Name)
+		}
+	}
 	// A call that repeats a request which has its start already is answered
 	// with that start, whatever is at work: the session it would be counted
 	// against may be its own.
 	if earlier, found, _ := h.cfg.Store.Outstanding(ctx, me, to, in.Body, files); found {
 		if _, has, _ := h.cfg.Store.LaunchOf(ctx, earlier.ID); has {
-			return &startWish{model: model, effort: effort, allowance: allowance}, nil
+			return wish, nil
 		}
 	}
 	if atWork := h.atWork(ctx); len(atWork) >= store.StartLimit {
@@ -123,7 +144,7 @@ func (h *handlers) wishToStart(ctx context.Context, me, to store.Party, in askIn
 				"Tell the user. A place is free when one of them has finished its turn or was stopped; `claude stop` with a session's id, in a terminal, stops it. %s",
 			len(atWork), spared, strings.Join(atWork, "\n"), withoutStart))
 	}
-	return &startWish{model: model, effort: effort, allowance: allowance}, nil
+	return wish, nil
 }
 
 // atWork lists the started sessions that take a place, one line each.
@@ -221,10 +242,9 @@ func sessionName(request store.Request) string {
 // How the session works is otherwise left as Claude Code has it, also when
 // it needs the user: it then waits, as any session does, and the sender is
 // shown that it waits. A request has one reply, and that is kept for the
-// result. One thing is asked for. In a git repository Claude Code may have a
-// background session make its edits in a git worktree of its own, so the
-// changes need not be in the folder the user looks at, and the reply is to
-// say where they are.
+// result. One thing is asked for: a session that works in a worktree of its
+// own leaves its changes where the user does not look, so the reply is to
+// say where the changes are.
 func openingPrompt(request store.Request) string {
 	return fmt.Sprintf("Dengon, the tool that carries messages between the user's agent chats, started this session for one handoff that another chat left for this project.\n\n"+
 		"1. Take the handoff: call Dengon's `read` tool (%s) with request_id %q and take set to true. It returns the message, who sent it and how to answer.\n"+
@@ -256,7 +276,7 @@ func (h *handlers) startFor(ctx context.Context, request store.Request, wish sta
 	// stop Claude Code half way through starting a session.
 	id, err := h.cfg.Start(context.WithoutCancel(ctx), claude.StartOptions{
 		Folder: launch.Folder, Name: launch.Name, Model: launch.Model, Effort: launch.Effort, Mode: launch.Mode,
-		AllowedTools: startedTools, Prompt: openingPrompt(request),
+		AllowedTools: startedTools, Prompt: openingPrompt(request), Worktree: wish.worktree,
 	})
 	switch {
 	case errors.Is(err, claude.ErrOutcomeUnknown):
@@ -297,13 +317,38 @@ func (h *handlers) startFor(ctx context.Context, request store.Request, wish sta
 	}
 	return fmt.Sprintf("A Claude session was started in that folder for it, in the background: it is named %q%s%s. Its first step is to take the request; it then does the work and replies.\n"+
 		"That it was started is all that is known so far. `read` with request_id %s shows whether the session has taken the request and what Claude Code says of the session: at work, waiting for the user, or done.\n"+
-		"%s", launch.Name, idOf(launch), with, request.ID, whereToFind(launch)), true
+		"%s\n%s", launch.Name, idOf(launch), with, request.ID, whereItWorks(wish), whereToFind(launch)), true
+}
+
+// whereItWorks says on which files the started session works, and, when it
+// shares the project's files with sessions that are at work there now, that
+// it does.
+func whereItWorks(wish startWish) string {
+	if wish.worktree {
+		return "It makes its edits in a git worktree of its own under `.claude/worktrees/` in that project, on a branch, and leaves the project's files as they are. " +
+			"Claude Code has such a session commit its work there and, when the repository has a remote, push that branch. Its reply says where its changes are."
+	}
+	out := "It works on the project's files directly, as a chat opened in that folder does."
+	if n := len(wish.beside); n > 0 {
+		var names []string
+		for _, name := range wish.beside {
+			if name != "" && len(names) < 3 {
+				names = append(names, fmt.Sprintf("%q", name))
+			}
+		}
+		among := ""
+		if len(names) > 0 {
+			among = ", among them " + strings.Join(names, ", ")
+		}
+		out += fmt.Sprintf(" %s at work in that folder right now%s, on the same files. Say so to the user in the same line. A session started with `worktree` set keeps to a git worktree of its own instead.",
+			counted(n, "other Claude session is", "other Claude sessions are"), among)
+	}
+	return out
 }
 
 // whereToFind says where the user sees a started session and how to reach it.
 func whereToFind(launch store.Launch) string {
-	where := "Where its edits go is as Claude Code has it for a background session: in a git repository, into a git worktree of its own, on a branch, unless the project's settings turn that off. The session is told to say in its reply where its changes are.\n" +
-		"The user finds the session in that project's editor window, in the session history, under its name."
+	where := "The user finds the session in that project's editor window, in the session history, under its name."
 	if launch.Session != "" {
 		where += fmt.Sprintf(" In a terminal, `claude attach %s` opens it and `claude stop %s` stops it.", launch.Session, launch.Session)
 	}

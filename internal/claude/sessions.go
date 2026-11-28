@@ -108,9 +108,22 @@ type StartOptions struct {
 	Model, Effort, Mode string
 	// AllowedTools are tools the session may call without asking.
 	AllowedTools []string
+	// Worktree says where the session makes its edits. False: in the folder
+	// itself, on the project's files, as a chat a person opened there does.
+	// True: in a git worktree of its own, which is Claude Code's own way for
+	// a background session. It is always said, one way or the other, so that
+	// the outcome does not depend on what a project's settings happen to say.
+	Worktree bool
 	// Prompt is the session's first message.
 	Prompt string
 }
+
+// Where a background session makes its edits, as the setting Claude Code
+// documents for it: its working copy, or a git worktree it moves into first.
+const (
+	editsInFolder   = `{"worktree":{"bgIsolation":"none"}}`
+	editsInWorktree = `{"worktree":{"bgIsolation":"worktree"}}`
+)
 
 // ErrOutcomeUnknown means Claude Code was asked to start a session and did
 // not answer in time. The session may or may not exist.
@@ -140,6 +153,11 @@ func Start(ctx context.Context, opts StartOptions) (string, error) {
 	if len(opts.AllowedTools) > 0 {
 		args = append(args, "--allowedTools", strings.Join(opts.AllowedTools, ","))
 	}
+	isolation := editsInFolder
+	if opts.Worktree {
+		isolation = editsInWorktree
+	}
+	args = append(args, "--settings", isolation)
 	// After "--" nothing is read as an option, whatever the prompt holds.
 	args = append(args, "--", opts.Prompt)
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)

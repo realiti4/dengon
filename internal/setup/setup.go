@@ -428,6 +428,7 @@ func nextSteps(paths Paths, changed int, hooksChanged bool) string {
 		"  \"...and start a session for it\"          Added to a handoff: a Claude Code session is started in that project,\n" +
 		"                                            takes the handoff and replies. Allow the folder once, in a terminal:\n" +
 		"                                            dengon start allow <folder>   (covers the folders below it too)\n" +
+		"                                            It works on the project's files; add \"in its own worktree\" to keep it apart.\n" +
 		"  \"you are Frontend\"                       Optional: said in a chat, gives it a name other chats can send to.\n" +
 		"  /second-opinion <what to review> asks with your explicit go-ahead. Without it, three requests in ten minutes is the limit.\n" +
 		"Your review note, which you can edit: " + filepath.Join(paths.DataDir, "review-note.md") + "\n" +

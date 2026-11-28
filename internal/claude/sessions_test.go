@@ -42,18 +42,19 @@ func TestStartRunsInTheFolderAndReturnsTheIdClaudeCodePrinted(t *testing.T) {
 	}
 	calls, _ := os.ReadFile(callLog)
 	want := folder + "\n--bg\n--name\nhandoff from shop (0123456789abcdef)\n--model\nopus\n--effort\nhigh\n--permission-mode\nauto\n" +
-		"--allowedTools\nmcp__dengon__read,mcp__dengon__reply\n--\n" + prompt + "\n"
+		"--allowedTools\nmcp__dengon__read,mcp__dengon__reply\n--settings\n{\"worktree\":{\"bgIsolation\":\"none\"}}\n--\n" + prompt + "\n"
 	if string(calls) != want {
 		t.Fatalf("claude was called with:\n%q\nwant:\n%q", calls, want)
 	}
 
 	// What the user did not set is not passed, so the project's own
-	// settings decide.
-	if _, err := Start(context.Background(), StartOptions{Folder: folder, Name: "n", Prompt: "p"}); err != nil {
+	// settings decide. Where the session edits is always said: here, in a
+	// worktree of its own.
+	if _, err := Start(context.Background(), StartOptions{Folder: folder, Name: "n", Prompt: "p", Worktree: true}); err != nil {
 		t.Fatal(err)
 	}
 	calls, _ = os.ReadFile(callLog)
-	if want := folder + "\n--bg\n--name\nn\n--\np\n"; string(calls) != want {
+	if want := folder + "\n--bg\n--name\nn\n--settings\n{\"worktree\":{\"bgIsolation\":\"worktree\"}}\n--\np\n"; string(calls) != want {
 		t.Fatalf("with nothing set, claude was called with:\n%q\nwant:\n%q", calls, want)
 	}
 }
