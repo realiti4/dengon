@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <b>Ask Codex for a second opinion or hand work to another project, right from the chat you're already in.</b>
+  <b>Message other coding agents and ask for their opinion, right from the chat you're already in.</b>
 </p>
 
 <p align="center">
