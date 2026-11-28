@@ -220,6 +220,13 @@ func (h *handlers) describeForReader(ctx context.Context, request store.Request,
 	// The chat that asked wrote the question and does not need it back in
 	// full with the answer; its first line is enough to place it.
 	out := describe(request, request.Asker != reader || request.Answer == nil)
+	if request.Answer == nil && request.Asker == reader && request.Folder != "" && !request.Withdrawn {
+		// Whether a session was started for it, whether that session took
+		// it, and what Claude Code says of the session now.
+		if started := h.launchLine(ctx, request); started != "" {
+			out += "\n" + started
+		}
+	}
 	if request.Answer != nil && request.Asker == reader {
 		if path, err := h.saveCopy(request); err == nil {
 			out += "\nA readable copy is saved at " + path + "."

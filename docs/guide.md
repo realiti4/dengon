@@ -51,6 +51,30 @@ That chat takes it, does the work and answers. The reply goes back to the chat t
 
 The chat that sent a handoff can always see where it is: waiting in the folder, taken and by which chat, answered, or withdrawn.
 
+### Having a session started for it
+
+> hand this to the project in ~/work/billing and start a session for it
+
+Your agent leaves the handoff for that folder and has Claude Code start a session there, in the background. The session takes the handoff, does the work and answers, and the reply comes back to the chat that asked. You do not have to open the other project. You can name a model and an effort: "with opus, high effort".
+
+You allow this once, in a terminal:
+
+```sh
+dengon start allow ~/work
+```
+
+That covers `~/work` and every folder below it, so the folder your projects are in is enough. Until you have allowed a folder, nothing is started there: your agent shows you the command instead. With `--mode auto` (or `acceptEdits`, `plan`, `dontAsk`, `manual`) you set the permission mode of the sessions started there; without it, each project's own setting applies.
+
+`dengon start` shows what is allowed and what was started. `dengon start revoke <folder>` takes an allowance back.
+
+Good to know:
+
+- **Where the work ends up.** In a git repository, Claude Code gives a background session a git worktree of its own under `.claude/worktrees/`. Its edits are on a branch, and your working copy is not touched. The session's reply says where its changes are. To have sessions edit a project's folder itself, set `worktree.bgIsolation` to `"none"` in that project's `.claude/settings.json`.
+- **Nothing is pushed.** A started session is told not to push and not to open a pull request, unless your handoff asks for it.
+- **Looking in.** The session is in that project's session history, named after the project the handoff came from. In a terminal, `claude attach <id>` opens it and `claude stop <id>` stops it. Your agent is given the id.
+- **When it gets stuck.** Ask how the handoff is doing. Your agent sees whether the session took the handoff, and whether it is at work, done, or waiting for you at a permission prompt.
+- **Limits.** A handoff gets one session. Three started sessions can be at work at a time. A session that runs in the background cannot have further sessions started. Claude Code itself starts nothing in a folder you never opened and trusted.
+
 ## Files
 
 When your agent attaches files, each is copied at that moment. The other agent reads that copy, so it sees what you sent even if you keep editing. A message can carry up to eight files of at most 2 MB each.

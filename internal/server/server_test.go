@@ -19,6 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/realiti4/dengon/internal/claude"
 	"github.com/realiti4/dengon/internal/store"
 )
 
@@ -49,6 +50,14 @@ type chat struct {
 	tabTitles map[string]string
 	// calls collects the record the tool keeps of each call.
 	calls []map[string]any
+	// sessions is what the pretend Claude Code lists, and starts collects the
+	// sessions it was asked to start. A started session joins the list as a
+	// background session at work. sessionsDown makes the list unreadable;
+	// startFails makes Claude Code refuse, or not answer in time.
+	sessions     []claude.Session
+	starts       []claude.StartOptions
+	sessionsDown bool
+	startFails   error
 }
 
 // connect starts a server for one chat. For Claude the chat id arrives in the
@@ -100,6 +109,27 @@ func connectIn(t *testing.T, dbPath, host, chatID, project string) *chat {
 			}
 			c.inbox = append(c.inbox, text)
 			return nil
+		},
+		Sessions: func(ctx context.Context) ([]claude.Session, error) {
+			if c.sessionsDown {
+				return nil, errors.New("`claude agents` failed: no such command")
+			}
+			return append([]claude.Session(nil), c.sessions...), nil
+		},
+		Start: func(ctx context.Context, opts claude.StartOptions) (string, error) {
+			c.starts = append(c.starts, opts)
+			if c.startFails != nil {
+				return "", c.startFails
+			}
+			// An id of its own for every session on the pretend computer:
+			// the chat that asked marks it, then the count of its starts.
+			mark := "10"
+			if len(chatID) >= 2 && strings.Trim(chatID[:2], "0123456789abcdef") == "" {
+				mark = chatID[:2]
+			}
+			id := fmt.Sprintf("5e55%s%02d", mark, len(c.starts))
+			c.sessions = append(c.sessions, claude.Session{ID: id, SessionID: id + "-0000-4000-8000-000000000000", Name: opts.Name, Folder: opts.Folder, Kind: claude.Background, State: "working", Status: "busy"})
+			return id, nil
 		},
 	}
 	c.cfg = cfg

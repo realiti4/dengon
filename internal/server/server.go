@@ -12,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/realiti4/dengon/internal/claude"
 	"github.com/realiti4/dengon/internal/hook"
 	"github.com/realiti4/dengon/internal/store"
 )
@@ -53,6 +54,11 @@ type Config struct {
 	// Post puts a message into this chat's own inbox. When nil, answers are
 	// not delivered into the chat and wait there for `read`.
 	Post func(text string) error
+	// Sessions lists the sessions Claude Code knows on this computer, and
+	// Start starts one in the background and returns the id Claude Code gave
+	// it. Tests replace them. When either is nil, no session can be started.
+	Sessions func(ctx context.Context) ([]claude.Session, error)
+	Start    func(ctx context.Context, opts claude.StartOptions) (string, error)
 }
 
 // ReviewCommand is the slash command with which the human gives their
@@ -103,7 +109,7 @@ func New(cfg Config) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "dengon", Version: cfg.Version}, &mcp.ServerOptions{Instructions: instructions(cfg.Host)})
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ask",
-		Description: "Send a question or a message to another agent's chat: the reviewer chat this chat is paired with, or a chat the user names, such as another project's Claude chat. Use it when the user asks for the other agent's view, or asks you to send or hand something over to it. The request is recorded before it is sent, and the call returns at once without waiting for the answer.",
+		Description: "Send a question or a message to another agent's chat: the reviewer chat this chat is paired with, or a chat the user names, such as another project's Claude chat. Use it when the user asks for the other agent's view, or asks you to send or hand something over to it. A message can also go to a project folder, and a session can be started there for it. The request is recorded before it is sent, and the call returns at once without waiting for the answer.",
 	}, traced(h, "ask", h.ask, func(in askInput) map[string]any {
 		to := "the paired reviewer"
 		switch {
@@ -115,7 +121,7 @@ func New(cfg Config) *mcp.Server {
 			to = "a name"
 		}
 		return map[string]any{"to": to, "body_length": len(in.Body), "files": len(in.Files), "on_reply": knownOnReply(in.OnReply),
-			"go_ahead": in.GoAhead != "", "gives_name": in.Name != ""}
+			"go_ahead": in.GoAhead != "", "gives_name": in.Name != "", "start": in.Start, "names_model": in.Model != "", "names_effort": in.Effort != ""}
 	}))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "reply",
@@ -202,6 +208,11 @@ type askInput struct {
 	GoAhead string `json:"go_ahead,omitempty" jsonschema:"only when you are carrying out the user's /second-opinion command: the go-ahead code that command printed. It makes this the one request the user authorised with the command, and its answer comes to this chat by itself. Leave it out for every other question."`
 	// Left out, OnReply means hold.
 	OnReply string `json:"on_reply,omitempty" jsonschema:"what happens when the answer comes: hold, wake or none. hold, which is also what leaving it out means: nothing happens by itself, and you open the answer with the read tool when the user comes back to the subject. wake: the answer is posted into this chat by itself when it is ready, and you report on it then. Use wake when the user's words show they want the answer brought to them, for example 'ask Codex and tell me what it says' or 'I am waiting on their answer'. none: this is a note and no answer is expected, for example 'send them v0.7 for reference'."`
+	// Start, Model and Effort ask for a session to be started for a message
+	// that goes to a project folder.
+	Start  bool   `json:"start,omitempty" jsonschema:"only with the full path of a project folder in to, and only when the user asks for a session to be started there: start a Claude Code session in that folder, in the background, that takes this message, does the work and replies. The user has to have allowed that folder for it; if they have not, nothing is sent and you are given the command to show them."`
+	Model  string `json:"model,omitempty" jsonschema:"only with start: the model the user named for the started session, for example opus or sonnet. Leave it out unless the user named one."`
+	Effort string `json:"effort,omitempty" jsonschema:"only with start: the effort the user named for the started session: low, medium, high, xhigh or max. Leave it out unless the user named one."`
 }
 
 type whoInput struct {
@@ -420,11 +431,16 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 	if err != nil {
 		return failure("file_problem", err.Error()+" Nothing was stored."+spared), nil, nil
 	}
+	files := fileRecords(frozen)
+	// A session to be started is checked now, while nothing is stored yet.
+	wish, refusal := h.wishToStart(ctx, me, reviewer, in, files, spared)
+	if refusal != nil {
+		return refusal, nil, nil
+	}
 	var (
 		request store.Request
 		created bool
 	)
-	files := fileRecords(frozen)
 	if goAhead != "" {
 		request, created, err = h.cfg.Store.CreateGrantedRequest(ctx, goAhead, me, reviewer, project, in.Body, files)
 	} else {
@@ -494,16 +510,28 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 		if request.Held {
 			how = fmt.Sprintf("Its answer is held: `read` with request_id %s opens it when the user is on that subject.", request.ID)
 		}
+		waiting := waitingLine(request)
+		if wish != nil {
+			// The same request, and this time, or again, a session is asked
+			// for. A request has one: an earlier start is reported, and only
+			// a request without one gets it now.
+			outcome, started := h.startFor(ctx, request, *wish)
+			if started {
+				waiting = outcome + "\nTell the user in one line that a session was started in that folder for it, and under which name."
+			} else {
+				waiting += "\n" + outcome
+			}
+		}
 		return text(fmt.Sprintf(
 			"This is the same request as %s, asked %s, which is still outstanding. Nothing new was sent.\n%s\n%s%s",
-			request.ID, clock(request.CreatedAt), waitingLine(request), how, nameNote)), nil, nil
+			request.ID, clock(request.CreatedAt), waiting, how, nameNote)), nil, nil
 	}
 	// Whether this is the first attempt or a retry, the reviewer is only ever
 	// pointed at frozen copies that exist and hold exactly what was hashed.
 	if err := h.ensureFrozenCopies(request, frozen); err != nil {
 		return failure("frozen_copy_problem", "Request "+request.ID+" is stored but was not sent: "+err.Error()), nil, nil
 	}
-	return text(h.deliver(ctx, request) + nameNote + h.stillUnanswered(ctx, me, request.ID)), nil, nil
+	return text(h.deliver(ctx, request, wish) + nameNote + h.stillUnanswered(ctx, me, request.ID)), nil, nil
 }
 
 // titles looks up the titles of some Codex chats. A missing title is normal.
@@ -521,12 +549,12 @@ func (h *handlers) titles(ctx context.Context, chats ...store.Presence) map[stri
 // deliver queues a stored request for its reviewer and reports exactly what
 // happened. "Queued" means Codex accepted the message, not that the reviewer
 // has it.
-func (h *handlers) deliver(ctx context.Context, request store.Request) string {
+func (h *handlers) deliver(ctx context.Context, request store.Request, wish *startWish) string {
 	if request.Reviewer.Host == "claude" {
 		return h.deliverToClaude(ctx, request)
 	}
 	if request.Reviewer.Host == store.HostFolder {
-		return h.deliverToFolder(ctx, request)
+		return h.deliverToFolder(ctx, request, wish)
 	}
 	stored := fmt.Sprintf("Request %s is stored for %s.", request.ID, h.describeParty(ctx, request.Reviewer))
 	if h.cfg.Queue == nil {

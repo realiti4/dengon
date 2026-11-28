@@ -4,7 +4,8 @@
 //	dengon mcp --host claude|codex   run the MCP server an agent chat starts
 //	dengon hook codex                handle one editor hook event (JSON on standard input)
 //	dengon grant                     record the human's go-ahead (run by the review commands)
-//	dengon ui                           open a window on the chats and messages recorded here
+//	dengon ui                        open a window on the chats and messages recorded here
+//	dengon start allow <folder>      let agent chats have sessions started in a folder; revoke undoes it
 //	dengon pair                      show which reviewer each chat uses, and the chats seen
 //	dengon list                      show recent review requests
 //	dengon version
@@ -31,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/realiti4/dengon/internal/claude"
@@ -55,7 +57,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("missing command: setup, ui, pair, list or version")
+		return errors.New("missing command: setup, ui, start, pair, list or version")
 	}
 	switch args[0] {
 	case "mcp":
@@ -72,11 +74,13 @@ func run(args []string) error {
 		return runUI(args[1:])
 	case "pair":
 		return runPair(args[1:])
+	case "start":
+		return runStart(args[1:])
 	case "version", "--version":
 		fmt.Println(version + buildIdentity())
 		return nil
 	}
-	return fmt.Errorf("unknown command %q: expected setup, ui, pair, list or version", args[0])
+	return fmt.Errorf("unknown command %q: expected setup, ui, start, pair, list or version", args[0])
 }
 
 // buildIdentity says which commit the program was built from, so an installed
@@ -174,6 +178,7 @@ func runMCP(args []string) error {
 	cfg := server.Config{
 		Host: *host, Store: st, Getenv: os.Getenv, Project: project, Version: version,
 		Queue: codex.Queue, DataDir: dataDir, Machine: machineName(), Titles: codex.Titles,
+		Sessions: claude.Sessions, Start: claude.Start,
 	}
 	// Titles of Claude chats, for the lists a person chooses from. They come
 	// from Claude Code's own records and are only ever shown.
@@ -527,4 +532,208 @@ func firstLine(s string) string {
 		line = line[:100] + "…"
 	}
 	return line
+}
+
+// startModes are the permission modes a started session can be given. The
+// mode that skips every permission check is left out on purpose: a session
+// nobody watches is the last place for it.
+var startModes = []string{"auto", "acceptEdits", "plan", "dontAsk", "manual"}
+
+// runStart is where the user says in which folders agent chats may have
+// sessions started, and sees what was started.
+//
+//	dengon start                           what is allowed, and what was started
+//	dengon start allow <folder> [--mode M]  allow a folder and every folder below it
+//	dengon start revoke <folder>           take that back
+func runStart(args []string) error {
+	const usage = "usage: dengon start allow <folder> [--mode " + "auto|acceptEdits|plan|dontAsk|manual" + "]\n" +
+		"       dengon start revoke <folder>\n" +
+		"       dengon start            (shows what is allowed and what was started)"
+	action := ""
+	if len(args) > 0 {
+		action, args = args[0], args[1:]
+	}
+	folder, mode, modeGiven := "", "", false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--mode" || arg == "-mode":
+			if i+1 >= len(args) {
+				return errors.New("--mode needs a value\n" + usage)
+			}
+			i++
+			mode, modeGiven = args[i], true
+		case strings.HasPrefix(arg, "--mode="):
+			mode, modeGiven = strings.TrimPrefix(arg, "--mode="), true
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown option %s\n%s", arg, usage)
+		case folder != "":
+			return errors.New("one folder at a time\n" + usage)
+		default:
+			folder = arg
+		}
+	}
+	st, err := openStore("")
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	switch action {
+	case "":
+		return showStarts(ctx, st)
+	case "allow":
+		if folder == "" {
+			return errors.New("name the folder\n" + usage)
+		}
+		if modeGiven && !contains(startModes, mode) {
+			if mode == "bypassPermissions" {
+				return errors.New("Dengon does not start sessions that skip every permission check. The modes are: " + strings.Join(startModes, ", "))
+			}
+			return fmt.Errorf("%q is not a permission mode Dengon passes on. The modes are: %s", mode, strings.Join(startModes, ", "))
+		}
+		if err := typedAtATerminal(os.Getenv, atTerminal()); err != nil {
+			return err
+		}
+		resolved, err := server.ResolveFolder(folder)
+		if err != nil {
+			return fmt.Errorf("%s is not a folder on this computer: %v", folder, err)
+		}
+		if err := st.AllowStart(ctx, resolved, mode); err != nil {
+			return err
+		}
+		setting := "each project's own setting"
+		if mode != "" {
+			setting = mode
+		}
+		fmt.Printf("Sessions may now be started in:\n\n  %s\n  and every folder below it\n\n"+
+			"Permission mode of the sessions started there: %s\n\n"+
+			"An agent chat can now have a Claude Code session started there for a handoff, when you ask for it:\n"+
+			"  \"hand this to the billing project and start a session for it\"\n"+
+			"Claude Code itself still starts nothing in a folder you never opened and trusted.\n\n"+
+			"Where the work ends up: in a git repository, Claude Code gives such a session a git worktree of its own\n"+
+			"(under .claude/worktrees/), so its edits are on a branch and your working copy is not touched. To have\n"+
+			"sessions edit a project's folder itself, set worktree.bgIsolation to \"none\" in that project's\n"+
+			".claude/settings.json. Dengon tells a started session not to push and not to open a pull request\n"+
+			"unless the handoff asks for it.\n\n"+
+			"To take it back: dengon start revoke %s\n", resolved, setting, resolved)
+		return nil
+	case "revoke":
+		if folder == "" {
+			return errors.New("name the folder\n" + usage)
+		}
+		// A folder that is gone can still be revoked, by its path as written.
+		resolved, err := server.ResolveFolder(folder)
+		if err != nil {
+			if resolved, err = filepath.Abs(folder); err != nil {
+				return err
+			}
+		}
+		removed, err := st.RevokeStart(ctx, resolved)
+		if err != nil {
+			return err
+		}
+		if removed {
+			fmt.Printf("The allowance for %s is removed.\n", resolved)
+		} else {
+			fmt.Printf("Nothing was recorded for %s itself, so nothing was removed.\n", resolved)
+		}
+		// What still allows sessions there is said, so that taking back one
+		// record is not mistaken for closing the folder.
+		remaining, err := st.Allowances(ctx)
+		if err != nil {
+			return err
+		}
+		if above, covered, _ := st.AllowanceFor(ctx, resolved); covered {
+			fmt.Printf("Sessions can still be started there: %s is allowed%s. Revoke that as well to close it.\n", above.Folder, modeNote(above.Mode))
+		}
+		for _, other := range remaining {
+			if other.Folder != resolved && store.Covers(resolved, other.Folder) {
+				fmt.Printf("Still allowed below it, by a record of its own: %s%s\n", other.Folder, modeNote(other.Mode))
+			}
+		}
+		fmt.Println("Sessions that were already started keep running; `claude agents` lists them and `claude stop <id>` stops one.")
+		return nil
+	}
+	return fmt.Errorf("unknown: dengon start %s\n%s", action, usage)
+}
+
+// atTerminal reports whether the command reads from and writes to a
+// terminal. Tests replace it.
+var atTerminal = func() bool {
+	return isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
+}
+
+// typedAtATerminal refuses to record an allowance unless the command was
+// typed at a terminal, outside an agent's shell.
+//
+// The allowance is the user's standing word that sessions may be started in
+// a folder, so an agent should not be the one to give it. This is a guard
+// against an agent doing so in passing, not a security boundary: a program
+// running as the same user could imitate a terminal or write the record
+// itself. The record says when a folder was allowed, not who allowed it.
+func typedAtATerminal(getenv func(string) string, terminal bool) error {
+	const why = "This command sets where agent chats may have sessions started, so it is for you to type, in a terminal of your own."
+	for _, name := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX"} {
+		if getenv(name) != "" {
+			return errors.New(why + " It was run from inside an agent's shell, and nothing was changed.")
+		}
+	}
+	if !terminal {
+		return errors.New(why + " It was not run at a terminal, and nothing was changed.")
+	}
+	return nil
+}
+
+func modeNote(mode string) string {
+	if mode == "" {
+		return ""
+	}
+	return " (permission mode " + mode + ")"
+}
+
+func contains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+// showStarts prints the folders sessions may be started in and the sessions
+// that were started, newest first, with what Claude Code says of each now.
+func showStarts(ctx context.Context, st *store.Store) error {
+	allowed, err := st.Allowances(ctx)
+	if err != nil {
+		return err
+	}
+	if len(allowed) == 0 {
+		fmt.Println("No folder is allowed yet, so no session can be started.\nAllow one, and every folder below it, with: dengon start allow <folder>")
+	} else {
+		fmt.Println("Sessions may be started in these folders and below them:")
+		for _, a := range allowed {
+			fmt.Printf("  %s%s, allowed %s\n", a.Folder, modeNote(a.Mode), a.At.Local().Format("2006-01-02 15:04"))
+		}
+	}
+	listed := server.RefreshStarted(ctx, server.Config{Store: st, Sessions: claude.Sessions})
+	started, err := st.Launches(ctx, 10)
+	if err != nil {
+		return err
+	}
+	if len(started) == 0 {
+		return nil
+	}
+	fmt.Println("\nSessions that were asked for, newest first:")
+	if listed != nil {
+		fmt.Printf("  (what Claude Code says of them now could not be read: %v)\n", listed)
+	}
+	for _, launch := range started {
+		request, err := st.Get(ctx, launch.RequestID)
+		if err != nil {
+			continue
+		}
+		fmt.Printf("  %s  in %s\n    %s\n", launch.At.Local().Format("2006-01-02 15:04"), launch.Folder, server.StartedLine(request, launch))
+	}
+	return nil
 }

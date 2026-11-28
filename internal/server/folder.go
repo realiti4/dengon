@@ -119,19 +119,37 @@ func (h *handlers) plainParty(ctx context.Context, party store.Party) string {
 }
 
 // deliverToFolder leaves a request for its folder and reports exactly that.
-// Nothing is posted anywhere, so there is no outcome to be unsure of.
-func (h *handlers) deliverToFolder(ctx context.Context, request store.Request) string {
+// Nothing is posted anywhere, so there is no outcome to be unsure of. When a
+// session was asked for, it is started here, after the request is in place
+// for it to take.
+func (h *handlers) deliverToFolder(ctx context.Context, request store.Request, wish *startWish) string {
 	stored := fmt.Sprintf("Request %s is stored for the project folder %s.", request.ID, request.Folder)
 	if err := h.cfg.Store.MarkQueued(ctx, request.ID, "store: waits for a chat in the folder"); err != nil {
 		return stored + "\nIt could not be handed over: " + err.Error()
 	}
-	lines := []string{
-		stored,
-		"It waits there, and the tool gives it to no chat. A Claude chat that works in that folder takes it when the user tells that chat to pick up the handoff, in a new chat or in one that is already open.",
-		h.runningIn(ctx, request),
-		fmt.Sprintf("`read` with request_id %s shows whether a chat has taken it. As long as none has, `read` with that id and withdraw takes it back.", request.ID),
+	lines := []string{stored}
+	tell := "Tell the user in one line that it waits in that folder and that they tell a chat there to pick up the handoff"
+	started := false
+	if wish != nil {
+		var outcome string
+		outcome, started = h.startFor(ctx, request, *wish)
+		lines = append(lines, outcome)
 	}
-	const tell = "Tell the user in one line that it waits in that folder and that they tell a chat there to pick up the handoff"
+	switch {
+	case started:
+		tell = "Tell the user in one line that a session was started in that folder for it, and under which name"
+		lines = append(lines, fmt.Sprintf("As long as the session has not taken the request, `read` with request_id %s and withdraw takes it back.", request.ID))
+	case wish != nil:
+		tell = "Tell the user in one line why no session was started, and that the handoff waits in that folder for a chat there to pick it up"
+		lines = append(lines,
+			"The request waits in the folder like any handoff, and the tool gives it to no chat. A Claude chat that works in that folder takes it when the user tells that chat to pick up the handoff.",
+			fmt.Sprintf("Once the cause is dealt with, calling `ask` again with the same text and `start`, within %d minutes, starts a session for this same request. `read` with request_id %s and withdraw takes it back.", int(store.PlainWindow.Minutes()), request.ID))
+	default:
+		lines = append(lines,
+			"It waits there, and the tool gives it to no chat. A Claude chat that works in that folder takes it when the user tells that chat to pick up the handoff, in a new chat or in one that is already open.",
+			h.runningIn(ctx, request),
+			fmt.Sprintf("`read` with request_id %s shows whether a chat has taken it. As long as none has, `read` with that id and withdraw takes it back.", request.ID))
+	}
 	switch {
 	case request.Held:
 		lines = append(lines,

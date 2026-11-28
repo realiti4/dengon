@@ -425,6 +425,9 @@ func nextSteps(paths Paths, changed int, hooksChanged bool) string {
 		"  \"hand this to the project in <folder>\"   Leaves it for that project. No chat gets it until you say, in a chat\n" +
 		"  \"pick up the handoff\"                    of that project, that it should take it. \"Take over the handoff\"\n" +
 		"                                            moves it to another chat there; \"withdraw that handoff\" takes it back.\n" +
+		"  \"...and start a session for it\"          Added to a handoff: a Claude Code session is started in that project,\n" +
+		"                                            takes the handoff and replies. Allow the folder once, in a terminal:\n" +
+		"                                            dengon start allow <folder>   (covers the folders below it too)\n" +
 		"  \"you are Frontend\"                       Optional: said in a chat, gives it a name other chats can send to.\n" +
 		"  /second-opinion <what to review> asks with your explicit go-ahead. Without it, three requests in ten minutes is the limit.\n" +
 		"Your review note, which you can edit: " + filepath.Join(paths.DataDir, "review-note.md") + "\n" +

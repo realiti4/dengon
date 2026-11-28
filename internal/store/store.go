@@ -274,7 +274,7 @@ func Open(path string) (*Store, error) {
 	// One connection per process keeps writes in order inside the process.
 	// Other processes are handled by SQLite's own locking and the busy timeout.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + startSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("prepare store at %s: %w", path, err)
 	}

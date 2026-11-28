@@ -317,11 +317,12 @@ func stepText(s store.Receipt) string {
 		"posting": "handing the answer over started", "post_failed": "handing the answer over failed", "shown": "answer handed to the asking chat",
 		"notify_requested": "asked to be told when answered",
 		"taken":            "taken", "withdrawn": "withdrawn by its sender",
+		"session_started": "a session was started for it", "session_start_failed": "no session was started",
 	}[s.State]
 	if what == "" {
 		what = s.State
 	}
-	if (s.State == "shown" || s.State == "taken") && s.Detail != "" {
+	if (s.State == "shown" || s.State == "taken" || s.State == "session_started") && s.Detail != "" {
 		what += " (" + s.Detail + ")"
 	}
 	if strings.HasSuffix(s.State, "_failed") && s.Detail != "" {
