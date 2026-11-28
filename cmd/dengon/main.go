@@ -612,10 +612,10 @@ func runStart(args []string) error {
 			"  \"hand this to the billing project and start a session for it\"\n"+
 			"Claude Code itself still starts nothing in a folder you never opened and trusted.\n\n"+
 			"Where the work ends up: in a git repository, Claude Code gives such a session a git worktree of its own\n"+
-			"(under .claude/worktrees/), so its edits are on a branch and your working copy is not touched. To have\n"+
-			"sessions edit a project's folder itself, set worktree.bgIsolation to \"none\" in that project's\n"+
-			".claude/settings.json. Dengon tells a started session not to push and not to open a pull request\n"+
-			"unless the handoff asks for it.\n\n"+
+			"(under .claude/worktrees/), so its edits are on a branch and your working copy is not touched. There it\n"+
+			"commits its work and, when the repository has a remote, pushes that branch; never to main. To have\n"+
+			"sessions edit a project's folder itself, as a chat you open does, set worktree.bgIsolation to \"none\"\n"+
+			"in that project's .claude/settings.json.\n\n"+
 			"To take it back: dengon start revoke %s\n", resolved, setting, resolved)
 		return nil
 	case "revoke":

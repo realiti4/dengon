@@ -77,9 +77,14 @@ func TestASessionIsStartedForAHandoff(t *testing.T) {
 		strings.Join(started.AllowedTools, ",") != "mcp__dengon__read,mcp__dengon__reply" {
 		t.Fatalf("the session was started with %+v", started)
 	}
-	has(t, "the opening prompt", started.Prompt, `request_id "`+id+`"`, "take set to true", "mcp__dengon__read", "mcp__dengon__reply", "Do not take it over",
-		"The user handles pushing and pull requests themselves: do not push anything and do not open a pull request, unless the message itself asks for it",
-		"say in the reply where the changes are")
+	has(t, "the opening prompt", started.Prompt, `request_id "`+id+`"`, "take set to true", "mcp__dengon__read", "mcp__dengon__reply", "Do not take it over", "say in the reply where the changes are")
+	// How the session works is Claude Code's business: the tool adds no rule
+	// of its own about git.
+	for _, rule := range []string{"push", "commit", "Do not open", "do not ask", "Nobody is watching"} {
+		if strings.Contains(started.Prompt, rule) {
+			t.Fatalf("the opening prompt sets a rule of its own (%q):\n%s", rule, started.Prompt)
+		}
+	}
 	if strings.Contains(started.Prompt, "backtest") {
 		t.Fatalf("the message itself is never part of what a session is started with:\n%s", started.Prompt)
 	}
@@ -87,7 +92,7 @@ func TestASessionIsStartedForAHandoff(t *testing.T) {
 		"is stored for the project folder "+where,
 		`A Claude session was started in that folder for it, in the background: it is named "`+name+`" (id 5e55aa01), with the model opus, high effort, the permission mode auto.`,
 		"That it was started is all that is known so far",
-		"make its edits in a git worktree of its own",
+		"unless the project's settings turn that off",
 		"in the session history, under its name",
 		"`claude attach 5e55aa01` opens it and `claude stop 5e55aa01` stops it",
 		"Tell the user in one line that a session was started in that folder for it, and under which name, and that you will come back when the reply arrives")

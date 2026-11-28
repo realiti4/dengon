@@ -69,8 +69,7 @@ That covers `~/work` and every folder below it, so the folder your projects are 
 
 Good to know:
 
-- **Where the work ends up.** In a git repository, Claude Code gives a background session a git worktree of its own under `.claude/worktrees/`. Its edits are on a branch, and your working copy is not touched. The session's reply says where its changes are. To have sessions edit a project's folder itself, set `worktree.bgIsolation` to `"none"` in that project's `.claude/settings.json`.
-- **Nothing is pushed.** A started session is told not to push and not to open a pull request, unless your handoff asks for it.
+- **Where the work ends up.** In a git repository, Claude Code gives a background session a git worktree of its own under `.claude/worktrees/`. Its edits are on a branch, and your working copy is not touched. Claude Code has the session commit there and, when the repository has a remote, push that branch; it never pushes to `main`. The session's reply says where its changes are. To have sessions edit a project's folder itself, set `worktree.bgIsolation` to `"none"` in that project's `.claude/settings.json`.
 - **Looking in.** The session is in that project's session history, named after the project the handoff came from. In a terminal, `claude attach <id>` opens it and `claude stop <id>` stops it. Your agent is given the id.
 - **When it gets stuck.** Ask how the handoff is doing. Your agent sees whether the session took the handoff, and whether it is at work, done, or waiting for you at a permission prompt.
 - **Limits.** A handoff gets one session. Three started sessions can be at work at a time. A session that runs in the background cannot have further sessions started. Claude Code itself starts nothing in a folder you never opened and trusted.

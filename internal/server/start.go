@@ -218,18 +218,18 @@ func sessionName(request store.Request) string {
 // and the request exactly: an agent told only to "pick up the handoff" may
 // go looking for a file of that name. It does not carry the message.
 //
-// Two things in it are about where the work ends up. In a git repository
-// Claude Code has a background session make its edits in a git worktree of
-// its own, and by default commit there and push the branch. Nothing leaves
-// the computer on this tool's account unless the message asks for it, so the
-// session is told not to push; and since the changes are not in the folder
-// the user looks at, it is told to say where they are.
+// How the session works is otherwise left as Claude Code has it, also when
+// it needs the user: it then waits, as any session does, and the sender is
+// shown that it waits. A request has one reply, and that is kept for the
+// result. One thing is asked for. In a git repository Claude Code may have a
+// background session make its edits in a git worktree of its own, so the
+// changes need not be in the folder the user looks at, and the reply is to
+// say where they are.
 func openingPrompt(request store.Request) string {
-	return fmt.Sprintf("Dengon, the tool that carries messages between the user's agent chats, started this session for one handoff that another chat left for this project. Nobody is watching this session while it works.\n\n"+
+	return fmt.Sprintf("Dengon, the tool that carries messages between the user's agent chats, started this session for one handoff that another chat left for this project.\n\n"+
 		"1. Take the handoff: call Dengon's `read` tool (%s) with request_id %q and take set to true. It returns the message, who sent it and how to answer.\n"+
 		"2. If the tool says that another chat holds the handoff, or that it was answered or withdrawn, stop there. Do not take it over and do not do the work.\n"+
-		"3. Otherwise do what the message asks, in this project. The user handles pushing and pull requests themselves: do not push anything and do not open a pull request, unless the message itself asks for it.\n"+
-		"4. Answer once with Dengon's `reply` tool (%s). If you changed files, say in the reply where the changes are: the folder or the worktree, and the branch. If you cannot go on without the user, say so in the reply and do not ask here.",
+		"3. Otherwise do what the message asks, in this project, and answer it once with Dengon's `reply` tool (%s). If you changed files, say in the reply where the changes are: the folder or the worktree, the branch, and the pull request if one was opened.",
 		startedTools[0], request.ID, startedTools[1])
 }
 
@@ -302,7 +302,7 @@ func (h *handlers) startFor(ctx context.Context, request store.Request, wish sta
 
 // whereToFind says where the user sees a started session and how to reach it.
 func whereToFind(launch store.Launch) string {
-	where := "In a git repository Claude Code has such a session make its edits in a git worktree of its own, on a branch, and not in the folder's working copy; the session is told to say in its reply where its changes are, and not to push.\n" +
+	where := "Where its edits go is as Claude Code has it for a background session: in a git repository, into a git worktree of its own, on a branch, unless the project's settings turn that off. The session is told to say in its reply where its changes are.\n" +
 		"The user finds the session in that project's editor window, in the session history, under its name."
 	if launch.Session != "" {
 		where += fmt.Sprintf(" In a terminal, `claude attach %s` opens it and `claude stop %s` stops it.", launch.Session, launch.Session)
