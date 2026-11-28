@@ -199,6 +199,9 @@ func (w *window) build(ctx context.Context) (pageView, error) {
 		return view, err
 	}
 	who := func(p store.Party) string {
+		if p.Host == store.HostFolder {
+			return "the folder " + filepath.Base(p.Session)
+		}
 		if l := labels[p]; l != "" {
 			return l
 		}
@@ -206,6 +209,11 @@ func (w *window) build(ctx context.Context) (pageView, error) {
 	}
 	for _, r := range requests {
 		row := messageRow{ID: r.ID, When: stamp(now, r.CreatedAt), From: who(r.Asker), To: who(r.Reviewer), FirstLine: firstLine(r.Body), Body: r.Body}
+		// A message left for a folder shows the folder also once a chat has
+		// taken it, since that is where it was sent.
+		if r.Folder != "" && r.Reviewer.Host != store.HostFolder {
+			row.To += " (from the folder " + filepath.Base(r.Folder) + ")"
+		}
 		row.Kind = kindOf(r)
 		row.Status, row.Tone = statusOf(r)
 		for _, f := range r.Files {
@@ -280,8 +288,14 @@ func statusOf(r store.Request) (text, tone string) {
 		return "answered, waiting to be opened", "wait"
 	case r.Answer != nil:
 		return "answered, on its way to the asking chat", "wait"
+	case r.Withdrawn:
+		return "withdrawn by its sender", "done"
+	case r.Reviewer.Host == store.HostFolder && r.Queued:
+		return "waiting in the folder, taken by no chat", "wait"
 	case r.Note && r.Presented:
 		return "delivered", "done"
+	case r.Presented && r.Folder != "":
+		return "taken by a chat, no answer yet", "wait"
 	case r.Presented:
 		return "in the other chat, no answer yet", "wait"
 	case r.PresentState == "presenting":
@@ -302,11 +316,12 @@ func stepText(s store.Receipt) string {
 		"presenting": "posting into the chat started", "presented": "entered the other chat", "present_failed": "posting failed",
 		"posting": "handing the answer over started", "post_failed": "handing the answer over failed", "shown": "answer handed to the asking chat",
 		"notify_requested": "asked to be told when answered",
+		"taken":            "taken", "withdrawn": "withdrawn by its sender",
 	}[s.State]
 	if what == "" {
 		what = s.State
 	}
-	if s.State == "shown" && s.Detail != "" {
+	if (s.State == "shown" || s.State == "taken") && s.Detail != "" {
 		what += " (" + s.Detail + ")"
 	}
 	if strings.HasSuffix(s.State, "_failed") && s.Detail != "" {

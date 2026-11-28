@@ -78,7 +78,9 @@ func (h *handlers) whenItArrives(request store.Request) string {
 // colleague reports whether a request went to another Claude chat. Such a
 // chat is a colleague working in its own project: what comes back is a report
 // on what was handed over. A Codex chat is asked for a second opinion.
-func colleague(request store.Request) bool { return request.Reviewer.Host == "claude" }
+func colleague(request store.Request) bool {
+	return request.Reviewer.Host == "claude" || request.Folder != ""
+}
 
 // frozenFile is a file under review, read once at the moment of asking.
 type frozenFile struct {

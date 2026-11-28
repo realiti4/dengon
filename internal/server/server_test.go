@@ -506,7 +506,7 @@ func TestAskWithoutAPairShowsTheChatsAndSpendsNothing(t *testing.T) {
 	}
 	// Two chats fit "the reviewer" here, so the agent is to ask; it would
 	// send without asking only where the user's words fit one chat alone.
-	for _, want := range []string{"If their words fit one chat and no other, send to it without asking", "If they fit two or more, or none, ask the user", "never by id"} {
+	for _, want := range []string{"If their words fit one chat and no other, send to it without asking", "If they fit two or more, ask the user", "never by id"} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("the list must say who decides, lacking %q:\n%s", want, list)
 		}
@@ -683,10 +683,11 @@ func TestAFailedSendLosesNothingAndCanBeTriedAgain(t *testing.T) {
 	}
 }
 
-// A Claude chat becomes a destination only when the user has chosen it and
-// given it a name. Being listed is not enough, and a chat nobody has seen
-// cannot be sent to at all.
-func TestAClaudeChatIsADestinationOnlyOnceTheUserNamedIt(t *testing.T) {
+// A Claude chat needs no name to be sent to: the sending agent picks it from
+// the list by what the user said, and the user never has to go into that
+// chat to name it. What is still refused is a chat nobody has seen, which
+// would be an address made up, and a chat sending to itself.
+func TestAClaudeChatNeedsNoNameToBeSentTo(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "dengon.db")
 	asker := connect(t, db, "claude", "claude-chat-1")
 	ctx := context.Background()
@@ -696,11 +697,6 @@ func TestAClaudeChatIsADestinationOnlyOnceTheUserNamedIt(t *testing.T) {
 	if !strings.Contains(unseen, "is not a Claude chat that Dengon has seen") {
 		t.Fatalf("an unseen chat must be refused as unseen:\n%s", unseen)
 	}
-	asker.store.Touch(ctx, store.Party{Host: "claude", Session: "another-chat"}, "/work/frontend", "desk-1", "running")
-	unnamed := asker.refused("ask", map[string]any{"to": "claude:another-chat", "body": "question", "go_ahead": code})
-	if !strings.Contains(unnamed, "has not given claude:another-chat a name yet") || !strings.Contains(unnamed, "only once it has a name") || !strings.Contains(unnamed, "`name` set to what the user called it") {
-		t.Fatalf("a chat the user has not named must be refused:\n%s", unnamed)
-	}
 	if text := asker.refused("ask", map[string]any{"to": "claude:claude-chat-1", "body": "question"}); !strings.Contains(text, "cannot send to itself") {
 		t.Fatalf("a chat must not send to itself:\n%s", text)
 	}
@@ -709,6 +705,21 @@ func TestAClaudeChatIsADestinationOnlyOnceTheUserNamedIt(t *testing.T) {
 	}
 	if requests, _, _ := asker.store.Counts(ctx); requests != 0 {
 		t.Fatalf("nothing may be stored, found %d", requests)
+	}
+
+	other := store.Party{Host: "claude", Session: "another-chat"}
+	asker.store.Touch(ctx, other, "/work/frontend", "desk-1", "running")
+	asker.tabTitles = map[string]string{other.Session: "Checkout redesign"}
+	sent := asker.ok("ask", map[string]any{"to": "claude:another-chat", "body": "question", "on_reply": "hold"})
+	if !strings.Contains(sent, `is stored for the Claude chat (claude:another-chat, working in /work/frontend on desk-1, "Checkout redesign" on its tab)`) || !strings.Contains(sent, "tell the user which chat it went to") {
+		t.Fatalf("a chat that was seen is sent to by its id, and the report says which chat it was:\n%s", sent)
+	}
+	if names, _ := asker.store.NamesOf(ctx, other); len(names) != 0 {
+		t.Fatalf("sending gives the chat no name: %q", names)
+	}
+	// The list tells the agent so, and no longer asks for a name.
+	if list := asker.ok("who", nil); !strings.Contains(list, "A chat needs no name to be sent to") || strings.Contains(list, "also needs `name`") {
+		t.Fatalf("the list must say that no name is needed:\n%s", list)
 	}
 }
 
@@ -1592,7 +1603,7 @@ func TestAHandoffToAnotherClaudeChat(t *testing.T) {
 
 	// "Send this to Frontend": nobody is known by that name yet.
 	list := backend.refused("ask", map[string]any{"to": "Frontend", "body": "The contract, v0.7."})
-	for _, want := range []string{`No chat is called "Frontend", so nothing was sent`, "only when it is given exactly", "In other projects:\n- no name · Claude chat · in /work/frontend · seen running in the last three minutes\n  id claude:bbbbbbbb-chat-frontend", "If their words fit one chat and no other, send to it without asking", "a Claude chat without a name also needs `name`", "never by id", `tells it "you are <name>"`} {
+	for _, want := range []string{`No chat is called "Frontend", so nothing was sent`, "only when it is given exactly", "In other projects:\n- no name · Claude chat · in /work/frontend · seen running in the last three minutes\n  id claude:bbbbbbbb-chat-frontend", "If their words fit one chat and no other, send to it without asking", "or its id if it has no name", "never by id", "set `to` to the full path of the project's folder", "A chat needs no name to be sent to"} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("the list lacks %q:\n%s", want, list)
 		}
@@ -2247,6 +2258,289 @@ func TestEveryRefusalHasAFixedReason(t *testing.T) {
 	}
 	if found < 40 {
 		t.Fatalf("expected to find the refusals in server.go, found %d", found)
+	}
+}
+
+// A handoff left for a project, as a person uses it: "hand this to the
+// forecasting project" in one chat, "pick up the handoff" in a chat of that
+// project, whenever that suits. The message waits in the folder; the tool
+// gives it to no chat, however many run there; one chat takes it; another
+// can take it over when that is asked; and the sender sees each state.
+func TestAHandoffLeftForAProjectFolder(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	folder := t.TempDir()
+	sender := connectIn(t, db, "claude", "aaaaaaaa-chat-shop", "/work/shop")
+	forecast := connectIn(t, db, "claude", "bbbbbbbb-chat-forecast", folder)
+	second := connectIn(t, db, "claude", "cccccccc-chat-forecast-2", folder)
+	outsider := connectIn(t, db, "claude", "dddddddd-chat-billing", "/work/billing")
+	ctx := context.Background()
+	for _, c := range []*chat{sender, forecast} {
+		if err := c.store.Touch(ctx, c.party, c.cfg.Project, "desk-1", "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender.tabTitles = map[string]string{forecast.party.Session: "Stage 1 backtest"}
+	plan := filepath.Join(t.TempDir(), "plan.md")
+	os.WriteFile(plan, []byte("stage 2 plan\n"), 0o644)
+	where := canonical(folder)
+
+	// What cannot be a destination: a path that is no folder, and a note.
+	for to, want := range map[string]string{filepath.Join(folder, "missing"): "it does not exist", plan: "it is a file"} {
+		if text := sender.refused("ask", map[string]any{"to": to, "body": "x"}); !strings.Contains(text, "is not a folder on this computer") || !strings.Contains(text, want) {
+			t.Fatalf("a path that is no folder must be refused (%s):\n%s", want, text)
+		}
+	}
+	if text := sender.refused("ask", map[string]any{"to": folder, "body": "For reference.", "on_reply": "none"}); !strings.Contains(text, "A note cannot be left for a project folder") {
+		t.Fatalf("a note cannot wait for a folder:\n%s", text)
+	}
+	if requests, _, _ := sender.store.Counts(ctx); requests != 0 {
+		t.Fatalf("nothing may be stored by a refused call, found %d", requests)
+	}
+
+	// Sent: it waits, and no chat is given it, though one runs in that folder.
+	report := sender.ok("ask", map[string]any{"to": folder, "body": "Run the backtest for stage 2.\nThe plan is attached.", "files": []string{plan}, "on_reply": "wake"})
+	id := idIn(t, report)
+	for _, want := range []string{
+		"is stored for the project folder " + where,
+		"the tool gives it to no chat",
+		"tells that chat to pick up the handoff",
+		`1 Claude chat was seen running in that folder in the last three minutes, among them "Stage 1 backtest". None of them has been given the message.`,
+		"`read` with that id and withdraw takes it back",
+		"The reply is posted into this chat by itself when it is recorded",
+		"what it means for the work here",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("the report lacks %q:\n%s", want, report)
+		}
+	}
+	for _, c := range []*chat{forecast, second, outsider} {
+		if n := DeliverRequests(ctx, c.cfg); n != 0 || len(c.inbox) != 0 {
+			t.Fatalf("a message for a folder is posted into no chat: %d posted into %s", n, c.party)
+		}
+	}
+	status := sender.ok("read", map[string]any{"request_id": id})
+	for _, want := range []string{"of the project folder " + where, "It waits in that folder and no chat has taken it yet", "It was sent less than a minute ago."} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("the sender's view lacks %q:\n%s", want, status)
+		}
+	}
+
+	// In the folder it is on offer; elsewhere it is not there at all.
+	offer := forecast.ok("read", nil)
+	if !strings.Contains(offer, "Left for this project folder and taken by no chat yet") || !strings.Contains(offer, "- request "+id+" from claude:aaaaaaaa-chat-shop, sent ") || !strings.Contains(offer, "Run the backtest for stage 2.") || strings.Contains(offer, "The plan is attached") {
+		t.Fatalf("a chat of the folder is shown what waits there, by its first line:\n%s", offer)
+	}
+	for _, c := range []*chat{outsider, sender} {
+		if text := c.ok("read", nil); strings.Contains(text, "Left for this project folder") {
+			t.Fatalf("what waits for a folder is offered in that folder only:\n%s", text)
+		}
+	}
+	for _, args := range []map[string]any{{"request_id": id}, {"request_id": id, "take": true}, {"request_id": id, "take_over": true}} {
+		if text := outsider.refused("read", args); !strings.Contains(text, "There is no request with the id") {
+			t.Fatalf("a chat of another folder can neither see nor take it:\n%s", text)
+		}
+	}
+
+	// Looking is not taking.
+	looked := forecast.ok("read", map[string]any{"request_id": id})
+	for _, want := range []string{"left for this project folder (" + where + ")", "From: the Claude chat claude:aaaaaaaa-chat-shop, working in /work/shop on desk-1.", "The plan is attached.", filepath.Join("snapshots", id, "01-plan.md"), "looking at it here has changed nothing", "and take: it is then this chat's"} {
+		if !strings.Contains(looked, want) {
+			t.Fatalf("the message as shown before taking lacks %q:\n%s", want, looked)
+		}
+	}
+	if strings.Contains(looked, "the `reply` tool") {
+		t.Fatalf("a chat that has not taken a message is not asked to answer it:\n%s", looked)
+	}
+	if got, _ := sender.store.Get(ctx, id); got.Reviewer != store.FolderParty(where) {
+		t.Fatalf("looking must change nothing: %+v", got.Reviewer)
+	}
+	if text := forecast.refused("reply", map[string]any{"request_id": id, "body": "Done."}); !strings.Contains(text, "waits for its folder and this chat has not taken it") {
+		t.Fatalf("a chat cannot answer what it has not taken:\n%s", text)
+	}
+
+	// "Pick up the handoff."
+	taken := forecast.ok("read", map[string]any{"request_id": id, "take": true})
+	for _, want := range []string{"[dengon request " + id + "] Message from another chat", "Run the backtest for stage 2.", filepath.Join("snapshots", id, "01-plan.md"), "call the `reply` tool with request_id " + id, "This chat has taken request " + id + ". It is this chat's now"} {
+		if !strings.Contains(taken, want) {
+			t.Fatalf("taking gives the chat the message and how to answer, lacking %q:\n%s", want, taken)
+		}
+	}
+	if n := DeliverRequests(ctx, forecast.cfg); n != 0 || len(forecast.inbox) != 0 {
+		t.Fatalf("a message a chat took itself is not posted into it as well: %d", n)
+	}
+	if text := forecast.ok("read", map[string]any{"request_id": id, "take": true}); !strings.Contains(text, "This chat already holds request "+id) {
+		t.Fatalf("taking twice changes nothing and says so:\n%s", text)
+	}
+	held := sender.ok("read", map[string]any{"request_id": id})
+	if !strings.Contains(held, "of the project folder "+where+", where claude:bbbbbbbb-chat-forecast took it") || !strings.Contains(held, "It was taken by that chat, which has not replied yet.") {
+		t.Fatalf("the sender sees which chat took it:\n%s", held)
+	}
+	if text := forecast.ok("read", nil); !strings.Contains(text, "Asked of this chat and not answered yet") || !strings.Contains(text, "- request "+id) || strings.Contains(text, "Left for this project folder") {
+		t.Fatalf("for the chat that took it, it is a request it owes an answer to:\n%s", text)
+	}
+	if text := sender.refused("read", map[string]any{"request_id": id, "withdraw": true}); !strings.Contains(text, "has been taken by the Claude chat") || !strings.Contains(text, "taking it back would not stop the work") {
+		t.Fatalf("a taken message cannot be withdrawn:\n%s", text)
+	}
+
+	// Another chat of the folder: it sees who holds it, and gets it only by taking it over.
+	if text := second.ok("read", nil); !strings.Contains(text, "Taken by another chat of this folder and not answered yet") || !strings.Contains(text, "- request "+id+" from claude:aaaaaaaa-chat-shop, taken by claude:bbbbbbbb-chat-forecast at ") {
+		t.Fatalf("another chat of the folder sees that it is taken, and by which chat:\n%s", text)
+	}
+	if text := second.refused("read", map[string]any{"request_id": id, "take": true}); !strings.Contains(text, "was taken by the Claude chat (claude:bbbbbbbb-chat-forecast") || !strings.Contains(text, "so it was not taken again") || !strings.Contains(text, "and take_over") {
+		t.Fatalf("a held message is not taken by accident:\n%s", text)
+	}
+	over := second.ok("read", map[string]any{"request_id": id, "take_over": true})
+	if !strings.Contains(over, "[dengon request "+id+"]") || !strings.Contains(over, "has taken request "+id+" over from the Claude chat (claude:bbbbbbbb-chat-forecast") || !strings.Contains(over, "which can no longer answer it") {
+		t.Fatalf("taking over moves the message and says from which chat:\n%s", over)
+	}
+	if text := forecast.refused("reply", map[string]any{"request_id": id, "body": "Too late."}); !strings.Contains(text, "is held by another chat of this folder now") {
+		t.Fatalf("the chat it was taken from can no longer answer:\n%s", text)
+	}
+
+	// The answer goes back to the chat that asked, as for any request.
+	second.ok("reply", map[string]any{"request_id": id, "body": "Backtest done: stage 2 holds."})
+	if n := DeliverAnswers(ctx, sender.cfg); n != 1 || len(sender.inbox) != 1 || !strings.Contains(sender.inbox[0], "The other chat has replied to request "+id) || !strings.Contains(sender.inbox[0], "Backtest done: stage 2 holds.") {
+		t.Fatalf("the reply is posted into the sending chat: %d posted, %q", n, sender.inbox)
+	}
+	if text := sender.refused("read", map[string]any{"request_id": id, "withdraw": true}); !strings.Contains(text, "already has its answer") {
+		t.Fatalf("an answered message cannot be withdrawn:\n%s", text)
+	}
+	if text := forecast.refused("read", map[string]any{"request_id": id, "take_over": true}); !strings.Contains(text, "is already answered") {
+		t.Fatalf("an answered message cannot be taken:\n%s", text)
+	}
+	if text := forecast.ok("read", map[string]any{"request_id": id}); !strings.Contains(text, "It was answered by claude:cccccccc-chat-forecast-2") || strings.Contains(text, "Backtest done") {
+		t.Fatalf("a chat of the folder that neither sent nor answered sees that it is finished, not the answer:\n%s", text)
+	}
+}
+
+// A folder reached through a link is the same folder: a message sent to
+// either path is found by a chat that works under either path.
+func TestAFolderReachedByALinkIsTheSameFolder(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	folder := t.TempDir()
+	link := filepath.Join(t.TempDir(), "forecast")
+	if err := os.Symlink(folder, link); err != nil {
+		t.Skip("links cannot be made here: " + err.Error())
+	}
+	sender := connectIn(t, db, "claude", "aaaaaaaa-chat-shop", "/work/shop")
+	direct := connectIn(t, db, "claude", "bbbbbbbb-chat-direct", folder)
+	linked := connectIn(t, db, "claude", "cccccccc-chat-linked", link)
+
+	report := sender.ok("ask", map[string]any{"to": link, "body": "Run the backtest."})
+	id := idIn(t, report)
+	if !strings.Contains(report, "is stored for the project folder "+canonical(folder)+".") {
+		t.Fatalf("the folder is stored under its one real path:\n%s", report)
+	}
+	for _, c := range []*chat{direct, linked} {
+		if text := c.ok("read", nil); !strings.Contains(text, "- request "+id) {
+			t.Fatalf("a chat working under either path is offered the message (%s):\n%s", c.cfg.Project, text)
+		}
+	}
+	if text := linked.ok("read", map[string]any{"request_id": id, "take": true}); !strings.Contains(text, "This chat has taken request "+id) {
+		t.Fatalf("and can take it:\n%s", text)
+	}
+}
+
+// The sender takes a handoff back while it waits in its folder. After that
+// nobody is offered it and nobody can take it.
+func TestAHandoffThatWaitsCanBeWithdrawn(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	folder := t.TempDir()
+	sender := connectIn(t, db, "claude", "aaaaaaaa-chat-shop", "/work/shop")
+	forecast := connectIn(t, db, "claude", "bbbbbbbb-chat-forecast", folder)
+	ctx := context.Background()
+	forecast.store.Touch(ctx, forecast.party, folder, "desk-1", "running")
+
+	// A chat can leave something for its own folder, for whichever chat is
+	// next there. It is not offered to the chat that sent it.
+	own := idIn(t, forecast.ok("ask", map[string]any{"to": folder, "body": "For whoever works here next."}))
+	if text := forecast.ok("read", nil); strings.Contains(text, "Left for this project folder") || !strings.Contains(text, "Held: request "+own+", asked ") || !strings.Contains(text, " of the project folder "+canonical(folder)+". It waits in that folder") {
+		t.Fatalf("a chat is not offered its own message; it sees it as a request it sent:\n%s", text)
+	}
+	forecast.ok("read", map[string]any{"request_id": own, "withdraw": true})
+
+	id := idIn(t, sender.ok("ask", map[string]any{"to": folder, "body": "Run the backtest."}))
+	if text := forecast.refused("read", map[string]any{"request_id": id, "withdraw": true}); !strings.Contains(text, "Only the chat that sent request "+id+" can withdraw it") {
+		t.Fatalf("only the sender withdraws:\n%s", text)
+	}
+	for _, args := range []map[string]any{{"withdraw": true}, {"take": true}, {"take_over": true}} {
+		if text := sender.refused("read", args); !strings.Contains(text, "Name the request") {
+			t.Fatalf("these need a request id:\n%s", text)
+		}
+	}
+	if text := sender.refused("read", map[string]any{"request_id": id, "take": true}); !strings.Contains(text, "A chat does not take its own request") {
+		t.Fatalf("a chat does not take its own request:\n%s", text)
+	}
+	done := sender.ok("read", map[string]any{"request_id": id, "withdraw": true})
+	if !strings.Contains(done, "Request "+id+" is withdrawn") || !strings.Contains(done, "no chat can take it") {
+		t.Fatalf("the withdrawal is confirmed:\n%s", done)
+	}
+	if text := forecast.ok("read", nil); strings.Contains(text, id) {
+		t.Fatalf("a withdrawn message is no longer offered:\n%s", text)
+	}
+	if text := forecast.refused("read", map[string]any{"request_id": id, "take": true}); !strings.Contains(text, "was withdrawn by the chat that sent it") {
+		t.Fatalf("a withdrawn message cannot be taken:\n%s", text)
+	}
+	if text := forecast.ok("read", map[string]any{"request_id": id}); !strings.Contains(text, "It was withdrawn by the chat that sent it. There is nothing to take.") {
+		t.Fatalf("looked at, a withdrawn message says so:\n%s", text)
+	}
+	if text := sender.ok("read", nil); !strings.Contains(text, "Nothing is waiting for this chat") {
+		t.Fatalf("for its sender a withdrawn message is finished:\n%s", text)
+	}
+	if text := sender.ok("read", map[string]any{"request_id": id}); !strings.Contains(text, "It was withdrawn by the chat that sent it") || strings.Contains(text, "It was sent") {
+		t.Fatalf("by its id it is still there, as withdrawn:\n%s", text)
+	}
+
+	// A message sent to one chat is that chat's from the start: it is neither taken nor withdrawn.
+	sender.store.SetName(ctx, "Forecast", forecast.party)
+	direct := idIn(t, sender.ok("ask", map[string]any{"to": "Forecast", "body": "For one chat."}))
+	if text := sender.refused("read", map[string]any{"request_id": direct, "withdraw": true}); !strings.Contains(text, "was sent to a chat and not left for a folder, so it cannot be withdrawn") {
+		t.Fatalf("a message to a chat is not withdrawn:\n%s", text)
+	}
+	if text := forecast.refused("read", map[string]any{"request_id": direct, "take": true}); !strings.Contains(text, "was sent to one chat and not left for a folder, so there is nothing to take") {
+		t.Fatalf("a message to a chat is not taken:\n%s", text)
+	}
+}
+
+// A request can enter a chat and never be answered there. The chat that
+// waits for it is reminded when it next sends something: by age and by how
+// far the request got. Fresh requests, held ones and answered ones are left out.
+func TestAnUnansweredRequestIsMentionedWhenTheChatSendsAgain(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "dengon.db")
+	asker := connect(t, db, "claude", "claude-chat-1")
+	asker.acceptQueue()
+	ctx := context.Background()
+	reviewer := store.Party{Host: "codex", Session: "thread-r"}
+	age := func(id string, by time.Duration) {
+		t.Helper()
+		if _, err := asker.store.Exec(ctx, `UPDATE messages SET created_ms = created_ms - ? WHERE id = ?`, by.Milliseconds(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	silent := idIn(t, asker.ok("ask", map[string]any{"to": "codex:thread-r", "body": "First question.", "on_reply": "wake"}))
+	held := idIn(t, asker.ok("ask", map[string]any{"body": "A held question.", "on_reply": "hold"}))
+	answered := idIn(t, asker.ok("ask", map[string]any{"body": "An answered question.", "on_reply": "wake"}))
+	for _, id := range []string{silent, held, answered} {
+		age(id, 2*time.Hour+10*time.Minute)
+	}
+	asker.store.StoreAnswer(ctx, answered, reviewer, "Fine.")
+	// The limit on plain requests counts by time, and these are old now.
+	fresh := asker.ok("ask", map[string]any{"body": "A new question.", "on_reply": "wake"})
+	if !strings.Contains(fresh, "Earlier requests of this chat that asked to be told and have no answer yet:\n- request "+silent+" to codex:thread-r, sent 2 hours 10 minutes ago: ") {
+		t.Fatalf("a request that got no answer is mentioned with its age and state:\n%s", fresh)
+	}
+	if strings.Contains(fresh, held) || strings.Contains(fresh, answered) || strings.Count(fresh, "- request ") != 1 {
+		t.Fatalf("held, answered and the new request itself are not mentioned:\n%s", fresh)
+	}
+	if text := asker.ok("read", map[string]any{"request_id": silent}); !strings.Contains(text, "It was sent 2 hours 10 minutes ago.") {
+		t.Fatalf("looked up, an unanswered request says how long it has waited:\n%s", text)
+	}
+	// Soon after sending there is nothing to mention.
+	quiet := connect(t, db, "claude", "claude-chat-2")
+	quiet.acceptQueue()
+	quiet.ok("ask", map[string]any{"to": "codex:thread-r", "body": "One.", "on_reply": "wake"})
+	if text := quiet.ok("ask", map[string]any{"body": "Two.", "on_reply": "wake"}); strings.Contains(text, "Earlier requests") {
+		t.Fatalf("a request sent a moment ago is not overdue:\n%s", text)
 	}
 }
 

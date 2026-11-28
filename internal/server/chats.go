@@ -20,9 +20,11 @@ type listedChat struct {
 
 // chatListRule says who decides where a message goes. It closes every list.
 const chatListRule = "Which chat a message goes to: work it out from what the user said, using the names and the titles above. " +
-	"If their words fit one chat and no other, send to it without asking: `to` is its name exactly as shown, or its id if it has no name; a Claude chat without a name also needs `name`, set to what the user called it. " +
-	"If they fit two or more, or none, ask the user, offering the chats by name and title, never by id. " +
-	"A chat that should be here and is not: the user sends any message in it, or tells it \"you are <name>\", and asks again."
+	"If their words fit one chat and no other, send to it without asking: `to` is its name exactly as shown, or its id if it has no name. " +
+	"If they fit two or more, ask the user, offering the chats by name and title, never by id. " +
+	"If the user means a project and no chat here fits, set `to` to the full path of the project's folder: the message waits there, and a Claude chat in that folder takes it when the user tells that chat to pick it up. " +
+	"A chat that should be here and is not: the user sends any message in it and asks again. " +
+	"A chat needs no name to be sent to; the user can still give one, by telling a chat \"you are <name>\"."
 
 // toldWhere asks the agent to name the destination to the user. The agent may
 // have chosen the chat from the user's words, and the user can catch a wrong

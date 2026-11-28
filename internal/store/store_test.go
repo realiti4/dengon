@@ -543,6 +543,7 @@ func TestRequestsFromAnOlderStoreKeepTheirOrdinaryBehaviour(t *testing.T) {
 	// The messages table as the earlier version made it, with one request in it.
 	for _, statement := range []string{
 		`ALTER TABLE messages DROP COLUMN on_reply`,
+		`ALTER TABLE messages DROP COLUMN to_folder`,
 		`INSERT INTO messages (id, kind, from_host, from_session, to_host, to_session, project, body, created_ms)
 		 VALUES ('old-request-0001', 'ask', 'claude', 'chat-a', 'codex', 'thread-r', '/project', 'an older question', 1)`,
 	} {
@@ -553,8 +554,11 @@ func TestRequestsFromAnOlderStoreKeepTheirOrdinaryBehaviour(t *testing.T) {
 	s.Close()
 
 	updated := open(t, path)
-	if got, err := updated.Get(ctx, "old-request-0001"); err != nil || got.Held {
+	if got, err := updated.Get(ctx, "old-request-0001"); err != nil || got.Held || got.Folder != "" || got.Withdrawn {
 		t.Fatalf("a request from the earlier version is an ordinary one: %+v %v", got, err)
+	}
+	if waiting, _, err := updated.CreatePlainRequest(ctx, claudeA, FolderParty("/work/forecast"), "/project", "a question for a folder", nil, OnReplyWake); err != nil || waiting.Folder != "/work/forecast" {
+		t.Fatalf("the updated store must take requests addressed to a folder: %+v %v", waiting, err)
 	}
 	if held, _, err := updated.CreatePlainRequest(ctx, claudeA, codexR, "/project", "a new held question", nil, OnReplyHold); err != nil || !held.Held {
 		t.Fatalf("the updated store must take held requests: %+v %v", held, err)
@@ -826,5 +830,215 @@ func TestMarkingARequestQueuedIsDoneOnce(t *testing.T) {
 	}
 	if waiting, _ := s.AwaitingPresentation(ctx, claudeB); len(waiting) != 1 {
 		t.Fatalf("and it is offered for posting once: %d", len(waiting))
+	}
+}
+
+// A request can be addressed to a project folder. It waits there, held by no
+// chat, until one chat working in that folder takes it. From then on it is
+// that chat's: addressed to it, answered by it alone, and never posted into
+// it a second time. Another chat of the folder can take it over when that is
+// said, and the first can then no longer answer.
+func TestARequestForAFolderWaitsUntilOneChatTakesIt(t *testing.T) {
+	ctx := context.Background()
+	s := open(t, filepath.Join(t.TempDir(), "dengon.db"))
+	folder := "/work/forecast"
+	request, created, err := s.CreatePlainRequest(ctx, claudeA, FolderParty(folder), "/work/shop", "Run the backtest.", nil, OnReplyWake)
+	if err != nil || !created || request.Folder != folder || request.Reviewer != FolderParty(folder) {
+		t.Fatalf("a request for a folder: %+v %v %v", request, created, err)
+	}
+	// Until it is handed over it is not on offer, like any other request.
+	if waiting, _ := s.WaitingFor(ctx, folder); len(waiting) != 0 {
+		t.Fatalf("a request that was not handed over must not be offered: %+v", waiting)
+	}
+	if err := s.MarkQueued(ctx, request.ID, "store: waits for a chat in the folder"); err != nil {
+		t.Fatal(err)
+	}
+	if waiting, _ := s.WaitingFor(ctx, folder); len(waiting) != 1 || waiting[0].ID != request.ID {
+		t.Fatalf("the request waits for its folder: %+v", waiting)
+	}
+	if elsewhere, _ := s.WaitingFor(ctx, "/work/other"); len(elsewhere) != 0 {
+		t.Fatalf("it waits for that folder and no other: %+v", elsewhere)
+	}
+	// Nobody holds it yet, so nobody can answer it.
+	if _, _, err := s.StoreAnswer(ctx, request.ID, claudeB, "Done."); !errors.Is(err, ErrNotReviewer) {
+		t.Fatalf("a chat that has not taken the request cannot answer it: %v", err)
+	}
+
+	taker, other := Party{Host: "claude", Session: "chat-forecast"}, Party{Host: "claude", Session: "chat-forecast-2"}
+	if previous, err := s.Take(ctx, request.ID, taker, false); err != nil || previous != FolderParty(folder) {
+		t.Fatalf("the first chat takes it from the folder: %v %v", previous, err)
+	}
+	got, _ := s.Get(ctx, request.ID)
+	if got.Reviewer != taker || got.Folder != folder || !got.Presented {
+		t.Fatalf("taken, it is that chat's, keeps its folder, and counts as having entered the chat: %+v", got)
+	}
+	if waiting, _ := s.WaitingFor(ctx, folder); len(waiting) != 0 {
+		t.Fatalf("a taken request no longer waits: %+v", waiting)
+	}
+	if held, _ := s.TakenIn(ctx, folder); len(held) != 1 || held[0].Reviewer != taker {
+		t.Fatalf("it is listed as taken in that folder: %+v", held)
+	}
+	if post, _ := s.AwaitingPresentation(ctx, taker); len(post) != 0 {
+		t.Fatalf("a request a chat took itself must not be posted into it as well: %+v", post)
+	}
+	if again, err := s.Take(ctx, request.ID, taker, false); err != nil || again != taker {
+		t.Fatalf("taking what the chat already holds changes nothing: %v %v", again, err)
+	}
+
+	// Another chat of the folder gets it only by saying it takes it over.
+	if holder, err := s.Take(ctx, request.ID, other, false); !errors.Is(err, ErrHeldByAnother) || holder != taker {
+		t.Fatalf("a held request is not taken by accident: %v %v", holder, err)
+	}
+	if previous, err := s.Take(ctx, request.ID, other, true); err != nil || previous != taker {
+		t.Fatalf("taking over moves it from the chat that held it: %v %v", previous, err)
+	}
+	if _, _, err := s.StoreAnswer(ctx, request.ID, taker, "Too late."); !errors.Is(err, ErrNotReviewer) {
+		t.Fatalf("the chat it was taken from can no longer answer: %v", err)
+	}
+	if _, created, err := s.StoreAnswer(ctx, request.ID, other, "Backtest done."); err != nil || !created {
+		t.Fatalf("the chat that holds it answers: %v %v", created, err)
+	}
+	if _, err := s.Take(ctx, request.ID, taker, true); !errors.Is(err, ErrAnswered) {
+		t.Fatalf("an answered request is finished: %v", err)
+	}
+	if held, _ := s.TakenIn(ctx, folder); len(held) != 0 {
+		t.Fatalf("an answered request is no longer listed as taken: %+v", held)
+	}
+	var steps []string
+	receipts, _ := s.Receipts(ctx, request.ID)
+	for _, receipt := range receipts {
+		if receipt.State == "taken" {
+			steps = append(steps, receipt.Detail)
+		}
+	}
+	if len(steps) != 2 || steps[0] != "by claude:chat-forecast" || steps[1] != "by claude:chat-forecast-2, from claude:chat-forecast" {
+		t.Fatalf("each change of hands is recorded: %q", steps)
+	}
+
+	// A request sent to a chat has its chat and cannot be taken.
+	direct, _ := s.CreateRequest(ctx, claudeA, claudeB, "/work/shop", "For one chat.")
+	if _, err := s.Take(ctx, direct.ID, other, true); !errors.Is(err, ErrNotForFolder) {
+		t.Fatalf("a request addressed to a chat is not up for taking: %v", err)
+	}
+}
+
+// Two chats that take the same request at the same moment: one gets it, and
+// the other is told who did.
+func TestOnlyOneChatTakesARequestForAFolder(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "dengon.db")
+	sender := open(t, path)
+	request, _, err := sender.CreatePlainRequest(ctx, claudeA, FolderParty("/work/forecast"), "/work/shop", "Run the backtest.", nil, OnReplyWake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.MarkQueued(ctx, request.ID, "")
+	const chats = 6
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		winners []Party
+		told    []Party
+	)
+	for i := 0; i < chats; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			own, err := Open(path) // each chat's server is a process of its own
+			if err != nil {
+				t.Errorf("open: %v", err)
+				return
+			}
+			defer own.Close()
+			me := Party{Host: "claude", Session: fmt.Sprintf("chat-%d", i)}
+			previous, err := own.Take(ctx, request.ID, me, false)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				winners = append(winners, me)
+			case errors.Is(err, ErrHeldByAnother):
+				told = append(told, previous)
+			default:
+				t.Errorf("take: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if len(winners) != 1 || len(told) != chats-1 {
+		t.Fatalf("exactly one chat takes it: %d took it, %d were refused", len(winners), len(told))
+	}
+	for _, holder := range told {
+		if holder != winners[0] {
+			t.Fatalf("a chat that lost is told who holds it: told %v, held by %v", holder, winners[0])
+		}
+	}
+	if receipts, _ := sender.Receipts(ctx, request.ID); countState(receipts, "taken") != 1 {
+		t.Fatalf("one taking is recorded: %+v", receipts)
+	}
+}
+
+func countState(receipts []Receipt, state string) int {
+	n := 0
+	for _, receipt := range receipts {
+		if receipt.State == state {
+			n++
+		}
+	}
+	return n
+}
+
+// The chat that sent a request for a folder can take it back while it waits.
+// Once a chat works on it, it cannot: taking it away would not stop the work.
+func TestARequestThatWaitsForAFolderCanBeWithdrawn(t *testing.T) {
+	ctx := context.Background()
+	s := open(t, filepath.Join(t.TempDir(), "dengon.db"))
+	folder := "/work/forecast"
+	request, _, _ := s.CreatePlainRequest(ctx, claudeA, FolderParty(folder), "/work/shop", "Run the backtest.", nil, OnReplyWake)
+	s.MarkQueued(ctx, request.ID, "")
+
+	if err := s.Withdraw(ctx, request.ID, claudeB); !errors.Is(err, ErrNotAsker) {
+		t.Fatalf("only the chat that sent it can withdraw it: %v", err)
+	}
+	if err := s.Withdraw(ctx, request.ID, claudeA); err != nil {
+		t.Fatalf("withdraw: %v", err)
+	}
+	if err := s.Withdraw(ctx, request.ID, claudeA); err != nil {
+		t.Fatalf("withdrawing twice changes nothing: %v", err)
+	}
+	if got, _ := s.Get(ctx, request.ID); !got.Withdrawn {
+		t.Fatalf("it is marked as withdrawn: %+v", got)
+	}
+	if waiting, _ := s.WaitingFor(ctx, folder); len(waiting) != 0 {
+		t.Fatalf("a withdrawn request is not offered: %+v", waiting)
+	}
+	if _, err := s.Take(ctx, request.ID, claudeB, true); !errors.Is(err, ErrWithdrawn) {
+		t.Fatalf("a withdrawn request cannot be taken: %v", err)
+	}
+	if pending, _ := s.Pending(ctx, claudeA); len(pending) != 0 {
+		t.Fatalf("a withdrawn request is finished for its sender: %+v", pending)
+	}
+	// Sent again, the same words are a new request, not the withdrawn one.
+	again, created, err := s.CreatePlainRequest(ctx, claudeA, FolderParty(folder), "/work/shop", "Run the backtest.", nil, OnReplyWake)
+	if err != nil || !created || again.ID == request.ID {
+		t.Fatalf("after a withdrawal the same request can be sent anew: %+v %v %v", again, created, err)
+	}
+
+	// A request a chat has taken, and one sent to a chat, cannot be withdrawn.
+	s.MarkQueued(ctx, again.ID, "")
+	if _, err := s.Take(ctx, again.ID, claudeB, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Withdraw(ctx, again.ID, claudeA); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("a taken request is not withdrawn: %v", err)
+	}
+	direct, _ := s.CreateRequest(ctx, claudeA, codexR, "/work/shop", "For one chat.")
+	if err := s.Withdraw(ctx, direct.ID, claudeA); !errors.Is(err, ErrNotWaiting) {
+		t.Fatalf("a request sent to a chat is not withdrawn: %v", err)
+	}
+	// A retry of the same call after a chat took the request is still that
+	// request, so nothing is sent twice.
+	if same, created, err := s.CreatePlainRequest(ctx, claudeA, FolderParty(folder), "/work/shop", "Run the backtest.", nil, OnReplyWake); err != nil || created || same.ID != again.ID {
+		t.Fatalf("a repeated request for a folder is the same request also once it is taken: %+v %v %v", same, created, err)
 	}
 }

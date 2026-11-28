@@ -420,9 +420,12 @@ func nextSteps(paths Paths, changed int, hooksChanged bool) string {
 		"  \"ask Codex what it thinks of this\"        The answer waits. Claude opens it when you come back to the subject.\n" +
 		"  \"ask Codex and tell me what it says\"      Claude comes back by itself when the answer is there.\n" +
 		"  \"let me know when that comes back\"        The same, for a question that was already sent.\n" +
-		"  \"you are Frontend\"                       Said in a chat, gives that chat the name other chats send to.\n" +
-		"  \"send this to Frontend\"                  Said in another chat, sends a message to it. Add \"and tell me what\n" +
-		"                                            they say\" or \"no answer needed\" as you wish.\n" +
+		"  \"send this to the checkout chat\"         Sends to another chat, which Claude finds by its title or name. Add\n" +
+		"                                            \"and tell me what they say\" or \"no answer needed\" as you wish.\n" +
+		"  \"hand this to the project in <folder>\"   Leaves it for that project. No chat gets it until you say, in a chat\n" +
+		"  \"pick up the handoff\"                    of that project, that it should take it. \"Take over the handoff\"\n" +
+		"                                            moves it to another chat there; \"withdraw that handoff\" takes it back.\n" +
+		"  \"you are Frontend\"                       Optional: said in a chat, gives it a name other chats can send to.\n" +
 		"  /second-opinion <what to review> asks with your explicit go-ahead. Without it, three requests in ten minutes is the limit.\n" +
 		"Your review note, which you can edit: " + filepath.Join(paths.DataDir, "review-note.md") + "\n" +
 		"To unregister it again: dengon setup --remove (your reviews, your note and the program itself are kept)\n"

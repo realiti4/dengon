@@ -28,6 +28,22 @@ var (
 	// ErrNoGrant means the human has not authorised a review for this chat, or
 	// the authorisation has been used or has expired.
 	ErrNoGrant = errors.New("no review has been authorised for this chat")
+	// ErrNotForFolder means a request was not addressed to a project folder,
+	// so no chat can take it: it has the chat it was sent to.
+	ErrNotForFolder = errors.New("this request was not addressed to a folder")
+	// ErrAnswered means a request already has its answer and is finished.
+	ErrAnswered = errors.New("this request is already answered")
+	// ErrWithdrawn means the chat that sent a request has taken it back.
+	ErrWithdrawn = errors.New("this request was withdrawn")
+	// ErrHeldByAnother means another chat has taken a request and the caller
+	// did not say that it is taking it over.
+	ErrHeldByAnother = errors.New("another chat has taken this request")
+	// ErrNotAsker means a chat other than the one that sent a request tried
+	// to do what only the sender may.
+	ErrNotAsker = errors.New("this chat did not send the request")
+	// ErrNotWaiting means a request no longer waits for a folder: a chat has
+	// taken it, or it was sent to a chat in the first place.
+	ErrNotWaiting = errors.New("this request does not wait for a folder")
 	// ErrTooManyPlain means this chat has sent as many requests without a
 	// go-ahead in a short time as it may without the human stepping in.
 	ErrTooManyPlain = errors.New("too many requests without a go-ahead in a short time")
@@ -84,6 +100,16 @@ type Party struct {
 
 func (p Party) String() string { return p.Host + ":" + p.Session }
 
+// HostFolder is the host of a party that is a project folder and not a chat.
+// A request can be addressed to a folder. It then waits there, held by no
+// chat, until a chat working in that folder takes it; from that moment it is
+// addressed to that chat like any other request.
+const HostFolder = "folder"
+
+// FolderParty is the party a request is addressed to while it waits for a
+// folder. ParseParty does not accept it: a folder is named by its path.
+func FolderParty(path string) Party { return Party{Host: HostFolder, Session: path} }
+
 // ParseParty reads the "host:session" form.
 func ParseParty(s string) (Party, error) {
 	host, session, ok := strings.Cut(strings.TrimSpace(s), ":")
@@ -136,6 +162,14 @@ type Request struct {
 	// there. PresentedTurn names the reviewer's turn it started, if known.
 	Presented     bool
 	PresentedTurn string
+	// Folder is the project folder the request was addressed to, when it was
+	// addressed to a folder and not to a chat. It stays after a chat has
+	// taken the request, and is what lets another chat of that folder take
+	// it over. While the request waits, Reviewer is FolderParty(Folder).
+	Folder string
+	// Withdrawn means the chat that sent the request took it back while it
+	// still waited for its folder. It is finished: nobody can take it.
+	Withdrawn bool
 	// PresentState is the latest step of posting into a Claude chat: "" when
 	// none was tried, "presenting" when a post was started and its outcome is
 	// not recorded, "presented", or "present_failed".
@@ -170,7 +204,8 @@ CREATE TABLE IF NOT EXISTS messages (
   project      TEXT NOT NULL,
   body         TEXT NOT NULL,
   created_ms   INTEGER NOT NULL,
-  on_reply     TEXT NOT NULL DEFAULT 'wake'
+  on_reply     TEXT NOT NULL DEFAULT 'wake',
+  to_folder    TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_reply_per_ask
   ON messages(in_reply_to) WHERE kind = 'reply';
@@ -247,6 +282,7 @@ func Open(path string) (*Store, error) {
 	for _, column := range [][3]string{
 		{"presence", "machine", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "on_reply", "TEXT NOT NULL DEFAULT 'wake'"},
+		{"messages", "to_folder", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := addColumnIfMissing(db, column[0], column[1], column[2]); err != nil {
 			db.Close()
@@ -328,7 +364,7 @@ func (s *Store) UnusedGrants(ctx context.Context, asker Party) (int, error) {
 // back an old request: after GrantLifetime the code buys nothing.
 func (s *Store) CreateGrantedRequest(ctx context.Context, grantID string, asker, reviewer Party, project, body string, files []File) (request Request, created bool, err error) {
 	now := s.now()
-	request = Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Project: project, Body: body, Files: files, CreatedAt: now, Authorised: true}
+	request = Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Folder: folderOf(reviewer), Project: project, Body: body, Files: files, CreatedAt: now, Authorised: true}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Request{}, false, err
@@ -396,13 +432,15 @@ func (s *Store) CreateGrantedRequest(ctx context.Context, grantID string, asker,
 // so that sending the same words again sends them again.
 func (s *Store) sameOutstanding(ctx context.Context, like Request, since time.Time) (Request, bool, error) {
 	earlier, err := s.query(ctx, `
-  AND a.from_host = ? AND a.from_session = ? AND a.to_host = ? AND a.to_session = ? AND a.body = ?
+  AND a.from_host = ? AND a.from_session = ? AND a.body = ?
+  AND ((a.to_host = ? AND a.to_session = ?) OR (? != '' AND a.to_folder = ?))
+  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'withdrawn')
   AND a.created_ms > ?
   AND (a.on_reply = 'none') = ?
   AND NOT (a.on_reply = 'none' AND EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'presented'))
   AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = r.id AND x.state = 'shown')
 ORDER BY a.created_ms DESC, a.id DESC`,
-		like.Asker.Host, like.Asker.Session, like.Reviewer.Host, like.Reviewer.Session, like.Body, since.UnixMilli(), like.Note)
+		like.Asker.Host, like.Asker.Session, like.Body, like.Reviewer.Host, like.Reviewer.Session, like.Folder, like.Folder, since.UnixMilli(), like.Note)
 	if err != nil {
 		return Request{}, false, err
 	}
@@ -429,7 +467,7 @@ func (s *Store) CreatePlainRequest(ctx context.Context, asker, reviewer Party, p
 		return Request{}, false, fmt.Errorf("unknown on_reply %q", onReply)
 	}
 	now := s.now()
-	request = Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Project: project, Body: body, Files: files, CreatedAt: now,
+	request = Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Folder: folderOf(reviewer), Project: project, Body: body, Files: files, CreatedAt: now,
 		Held: onReply != OnReplyWake, Note: onReply == OnReplyNone}
 	if earlier, found, err := s.sameOutstanding(ctx, request, now.Add(-PlainWindow)); err != nil {
 		return Request{}, false, err
@@ -537,7 +575,7 @@ func (s *Store) ClaimSubmission(ctx context.Context, requestID string) (bool, er
 // calls it: it exists for tests and for flows that are not reviews.
 func (s *Store) CreateRequest(ctx context.Context, asker, reviewer Party, project, body string) (Request, error) {
 	now := s.now()
-	req := Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Project: project, Body: body, CreatedAt: now}
+	req := Request{ID: NewID(now), Asker: asker, Reviewer: reviewer, Folder: folderOf(reviewer), Project: project, Body: body, CreatedAt: now}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Request{}, err
@@ -559,10 +597,16 @@ func insertRequest(ctx context.Context, tx *sql.Tx, req Request) error {
 	case req.Held:
 		onReply = OnReplyHold
 	}
+	// A request addressed to a folder keeps that folder for good, also once
+	// a chat has taken it and to_host and to_session name that chat.
+	folder := ""
+	if req.Reviewer.Host == HostFolder {
+		folder = req.Reviewer.Session
+	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO messages (id, kind, from_host, from_session, to_host, to_session, project, body, created_ms, on_reply)
-		 VALUES (?, 'ask', ?, ?, ?, ?, ?, ?, ?, ?)`,
-		req.ID, req.Asker.Host, req.Asker.Session, req.Reviewer.Host, req.Reviewer.Session, req.Project, req.Body, req.CreatedAt.UnixMilli(), onReply); err != nil {
+		`INSERT INTO messages (id, kind, from_host, from_session, to_host, to_session, project, body, created_ms, on_reply, to_folder)
+		 VALUES (?, 'ask', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		req.ID, req.Asker.Host, req.Asker.Session, req.Reviewer.Host, req.Reviewer.Session, req.Project, req.Body, req.CreatedAt.UnixMilli(), onReply, folder); err != nil {
 		return fmt.Errorf("store request: %w", err)
 	}
 	return addReceipt(ctx, tx, req.ID, "stored", "", req.CreatedAt)
@@ -630,7 +674,9 @@ const requestColumns = `
   a.on_reply = 'none',
   COALESCE((SELECT x.state FROM receipts x WHERE x.message_id = a.id
             AND x.state IN ('presenting', 'presented', 'present_failed')
-            ORDER BY x.at_ms DESC, x.rowid DESC LIMIT 1), '')
+            ORDER BY x.at_ms DESC, x.rowid DESC LIMIT 1), ''),
+  a.to_folder,
+  EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'withdrawn')
 FROM messages a
 LEFT JOIN messages r ON r.in_reply_to = a.id AND r.kind = 'reply'
 WHERE a.kind = 'ask'`
@@ -646,7 +692,8 @@ func scanRequest(row rowScanner) (Request, error) {
 	)
 	if err := row.Scan(&req.ID, &req.Asker.Host, &req.Asker.Session, &req.Reviewer.Host, &req.Reviewer.Session,
 		&req.Project, &req.Body, &createdMS, &ansID, &ansHost, &ansSess, &ansB, &ansMS, &req.Shown,
-		&req.Queued, &req.Presented, &req.PresentedTurn, &req.SendState, &req.Held, &req.Authorised, &req.Note, &req.PresentState); err != nil {
+		&req.Queued, &req.Presented, &req.PresentedTurn, &req.SendState, &req.Held, &req.Authorised, &req.Note, &req.PresentState,
+		&req.Folder, &req.Withdrawn); err != nil {
 		return Request{}, err
 	}
 	req.CreatedAt = time.UnixMilli(createdMS)
@@ -728,6 +775,7 @@ func (s *Store) Pending(ctx context.Context, asker Party) ([]Request, error) {
 	return s.query(ctx, `
   AND a.from_host = ? AND a.from_session = ?
   AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = r.id AND x.state = 'shown')
+  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'withdrawn')
   AND (r.id IS NOT NULL
        OR a.created_ms > ?
        OR EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'submitted'))
@@ -842,6 +890,144 @@ func (s *Store) MarkQueued(ctx context.Context, requestID, detail string) error 
 		WHERE NOT EXISTS (SELECT 1 FROM receipts WHERE message_id = ? AND state = 'submitted')`,
 		requestID, detail, s.now().UnixMilli(), requestID)
 	return err
+}
+
+func folderOf(reviewer Party) string {
+	if reviewer.Host == HostFolder {
+		return reviewer.Session
+	}
+	return ""
+}
+
+// WaitingFor returns the requests that wait for a folder and that no chat
+// has taken, oldest first. A request counts once it was handed over, like
+// any other; one that was withdrawn or answered does not.
+func (s *Store) WaitingFor(ctx context.Context, folder string) ([]Request, error) {
+	return s.query(ctx, `
+  AND a.to_host = ? AND a.to_session = ? AND r.id IS NULL
+  AND EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'submitted')
+  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = a.id AND x.state = 'withdrawn')
+ORDER BY a.created_ms, a.id`, HostFolder, folder)
+}
+
+// TakenIn returns the requests addressed to a folder that a chat has taken
+// and not answered yet, oldest first. They are what another chat of the
+// folder could take over.
+func (s *Store) TakenIn(ctx context.Context, folder string) ([]Request, error) {
+	return s.query(ctx, `
+  AND a.to_folder = ? AND a.to_folder != '' AND a.to_host != ? AND r.id IS NULL
+ORDER BY a.created_ms, a.id`, folder, HostFolder)
+}
+
+// Take gives a request that was addressed to a folder to one chat. The chat
+// then holds it: the request is addressed to it, it alone can answer, and
+// the request counts as having entered that chat, so nothing posts it there
+// a second time.
+//
+// Only one chat can win. The change is made on the condition that the
+// request is still held by whoever held it when it was looked up, so of two
+// chats that take at the same moment one gets it and the other is told who
+// did. A request that a chat already holds changes hands only when takeOver
+// is set, which is how a request is moved away from a chat that stalled. The
+// earlier holder is returned; it can no longer answer.
+//
+// Whether the taking chat works in that folder is for the caller to check:
+// the store does not know where a chat works.
+func (s *Store) Take(ctx context.Context, requestID string, taker Party, takeOver bool) (previous Party, err error) {
+	req, err := s.Get(ctx, requestID)
+	if err != nil {
+		return Party{}, err
+	}
+	switch {
+	case req.Folder == "":
+		return Party{}, ErrNotForFolder
+	case req.Answer != nil:
+		return req.Reviewer, ErrAnswered
+	case req.Withdrawn:
+		return Party{}, ErrWithdrawn
+	case req.Reviewer == taker:
+		return taker, nil
+	case req.Reviewer.Host != HostFolder && !takeOver:
+		return req.Reviewer, ErrHeldByAnother
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Party{}, err
+	}
+	defer tx.Rollback()
+	updated, err := tx.ExecContext(ctx, `
+		UPDATE messages SET to_host = ?, to_session = ?
+		WHERE id = ? AND kind = 'ask' AND to_host = ? AND to_session = ?
+		  AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.in_reply_to = messages.id AND r.kind = 'reply')
+		  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = messages.id AND x.state = 'withdrawn')`,
+		taker.Host, taker.Session, requestID, req.Reviewer.Host, req.Reviewer.Session)
+	if err != nil {
+		return Party{}, fmt.Errorf("take request: %w", err)
+	}
+	if n, _ := updated.RowsAffected(); n == 0 {
+		// It changed between the look and the change: another chat took it,
+		// or it was answered or withdrawn. Say which, from what is there now.
+		tx.Rollback()
+		now, err := s.Get(ctx, requestID)
+		switch {
+		case err != nil:
+			return Party{}, err
+		case now.Answer != nil:
+			return now.Reviewer, ErrAnswered
+		case now.Withdrawn:
+			return Party{}, ErrWithdrawn
+		}
+		return now.Reviewer, ErrHeldByAnother
+	}
+	at := s.now()
+	detail := "by " + taker.String()
+	if req.Reviewer.Host != HostFolder {
+		detail += ", from " + req.Reviewer.String()
+	}
+	if err := addReceipt(ctx, tx, requestID, "taken", detail, at); err != nil {
+		return Party{}, err
+	}
+	if err := addReceipt(ctx, tx, requestID, "presented", "taken in that chat", at); err != nil {
+		return Party{}, err
+	}
+	return req.Reviewer, tx.Commit()
+}
+
+// Withdraw takes back a request that still waits for its folder. Only the
+// chat that sent it can, and only while no chat has taken it: once a chat
+// works on a request, taking the request away would not stop the work. It
+// does nothing the second time.
+func (s *Store) Withdraw(ctx context.Context, requestID string, asker Party) error {
+	req, err := s.Get(ctx, requestID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case req.Asker != asker:
+		return ErrNotAsker
+	case req.Withdrawn:
+		return nil
+	case req.Answer != nil:
+		return ErrAnswered
+	case req.Reviewer.Host != HostFolder:
+		return ErrNotWaiting
+	}
+	inserted, err := s.db.ExecContext(ctx, `
+		INSERT INTO receipts (message_id, state, detail, at_ms)
+		SELECT ?, 'withdrawn', '', ?
+		WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = ? AND m.to_host = ?)
+		  AND NOT EXISTS (SELECT 1 FROM receipts x WHERE x.message_id = ? AND x.state = 'withdrawn')`,
+		requestID, s.now().UnixMilli(), requestID, HostFolder, requestID)
+	if err != nil {
+		return fmt.Errorf("withdraw request: %w", err)
+	}
+	if n, _ := inserted.RowsAffected(); n == 0 {
+		// A chat took it in the moment between: it no longer waits.
+		if now, err := s.Get(ctx, requestID); err == nil && !now.Withdrawn {
+			return ErrNotWaiting
+		}
+	}
+	return nil
 }
 
 // LastExchange returns the most recent request that passed between two chats,

@@ -77,11 +77,30 @@ func TestTheWindowShowsChatsMessagesAndHowFarEachGot(t *testing.T) {
 	st.MarkQueued(ctx, uncertain.ID, "store")
 	st.ClaimPresenting(ctx, uncertain.ID)
 
+	// Messages left for a folder: one that waits, one a chat took, one withdrawn.
+	// They are stored directly: a chat may send only a few plain requests in a short time.
+	left, _ := st.CreateRequest(ctx, backend, store.FolderParty("/work/forecast"), "/work/backend", "Run the backtest.")
+	st.MarkQueued(ctx, left.ID, "store")
+	picked, _ := st.CreateRequest(ctx, backend, store.FolderParty("/work/frontend"), "/work/backend", "Check the form.")
+	st.MarkQueued(ctx, picked.ID, "store")
+	if _, err := st.Take(ctx, picked.ID, frontend, false); err != nil {
+		t.Fatal(err)
+	}
+	back, _ := st.CreateRequest(ctx, backend, store.FolderParty("/work/forecast"), "/work/backend", "Never mind this one.")
+	st.MarkQueued(ctx, back.ID, "store")
+	if err := st.Withdraw(ctx, back.ID, backend); err != nil {
+		t.Fatal(err)
+	}
+
 	code, body := get(t, handler, "GET", "127.0.0.1:4000", "/secret-part/")
 	if code != http.StatusOK {
 		t.Fatalf("the page must be served, got %d", code)
 	}
 	for _, want := range []string{
+		// A message for a folder: where it was sent, and whether a chat has it.
+		`Contract work<span class="arrow">→</span>the folder forecast`, "waiting in the folder, taken by no chat",
+		`Contract work<span class="arrow">→</span>Frontend (from the folder frontend)`, "taken by a chat, no answer yet", "taken (by claude:" + frontend.Session + ")",
+		"withdrawn by its sender",
 		// Chats, by what a person knows them by.
 		">Frontend<", "“Checkout redesign” on its tab", "Contract work", "Plan review", "Codex · backend · desk-1", "seen running in the last three minutes",
 		// Messages: who to whom, by name or title, and the first line only in the row.

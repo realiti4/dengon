@@ -103,9 +103,9 @@ func New(cfg Config) *mcp.Server {
 	}))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read",
-		Description: "Without a request id: show what is waiting for this chat, which works after the chat was closed and resumed. Held answers are listed, not opened. With a request id: open that one answer, or, with notify, have it posted into this chat when it comes. With chats: list the chats Dengon has seen and the names the user gave them.",
+		Description: "Without a request id: show what is waiting for this chat, which works after the chat was closed and resumed. Held answers are listed, not opened. With a request id: open that one answer, or, with notify, have it posted into this chat when it comes. With chats: list the chats Dengon has seen and the names the user gave them. It also shows what waits for the project folder this chat works in, and with take it takes one such message for this chat.",
 	}, traced(h, "read", h.read, func(in readInput) map[string]any {
-		return map[string]any{"by_id": in.RequestID != "", "notify": in.Notify, "chats": in.Chats}
+		return map[string]any{"by_id": in.RequestID != "", "notify": in.Notify, "chats": in.Chats, "take": in.Take, "take_over": in.TakeOver, "withdraw": in.Withdraw}
 	}))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "who",
@@ -171,7 +171,7 @@ func knownOnReply(value string) string {
 type handlers struct{ cfg Config }
 
 type askInput struct {
-	To    string   `json:"to,omitempty" jsonschema:"the destination: the name of a chat exactly as the list of chats shows it, for example Frontend, or a chat id written as host:session. If it is not plain which chat the user means, call who first: it lists the chats with their names and titles. Leave it out to use the reviewer this chat is paired with."`
+	To    string   `json:"to,omitempty" jsonschema:"the destination: the name of a chat exactly as the list of chats shows it, for example Frontend; or a chat id written as host:session; or the full path of a project folder, when the user hands something to a project and not to one chat: the message then waits in that folder until a Claude chat there takes it. If it is not plain which chat the user means, call who first: it lists the chats with their names and titles. Leave it out to use the reviewer this chat is paired with."`
 	Name  string   `json:"name,omitempty" jsonschema:"only together with a chat id in to: what the user called that chat, in their own word. The name is remembered and can be used as to from then on. Do not invent one."`
 	Body  string   `json:"body" jsonschema:"the question, written so it can be understood without this conversation. If the user gave the question in their own words, put it first and unchanged, after 'The user asks: '. Then, under 'Context, written by the asking agent:', say what it is about and where the files are. Describe; do not argue for your own position."`
 	Files []string `json:"files,omitempty" jsonschema:"paths of the files to review; each is frozen as it is now and the reviewer reads the frozen copy"`
@@ -195,8 +195,13 @@ type readInput struct {
 	RequestID string `json:"request_id,omitempty" jsonschema:"optional: one request to look up; leave out to see everything waiting for this chat"`
 	// Notify is optional so that a chat which still holds the earlier form of
 	// this tool keeps working.
-	Chats  bool `json:"chats,omitempty" jsonschema:"list the chats Dengon has seen on this computer, with the names the user gave them, instead of what is waiting"`
-	Notify bool `json:"notify,omitempty" jsonschema:"with a request id of a question this chat sent held: if its answer is not there yet, have it posted into this chat by itself when it comes. Use it when the user asks to be told about a question that was already sent, for example 'let me know when that comes back'. It sends nothing new to the reviewer. If the answer is already there, it is opened now."`
+	Chats bool `json:"chats,omitempty" jsonschema:"list the chats Dengon has seen on this computer, with the names the user gave them, instead of what is waiting"`
+	// Take, TakeOver and Withdraw act on one request that was addressed to
+	// a project folder.
+	Take     bool `json:"take,omitempty" jsonschema:"with the request id of a message that waits for the project folder this chat works in: take it, so that it becomes this chat's to work on and answer. Use it when the user tells this chat to pick up a handoff."`
+	TakeOver bool `json:"take_over,omitempty" jsonschema:"like take, for a message another chat of this folder has taken and not answered: move it to this chat. Only when the user asks for it to be taken over."`
+	Withdraw bool `json:"withdraw,omitempty" jsonschema:"with the request id of a message this chat sent to a project folder and that no chat has taken yet: take it back, so that nobody can take it"`
+	Notify   bool `json:"notify,omitempty" jsonschema:"with a request id of a question this chat sent held: if its answer is not there yet, have it posted into this chat by itself when it comes. Use it when the user asks to be told about a question that was already sent, for example 'let me know when that comes back'. It sends nothing new to the reviewer. If the answer is already there, it is opened now."`
 }
 
 // caller works out which chat is making the call.
@@ -311,7 +316,6 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 				giveName, h.describeParty(ctx, holder), spared, giveName, giveName)), nil, nil
 		}
 	}
-	byName := "" // the name the destination was found under
 	switch to := strings.TrimSpace(in.To); {
 	case !named:
 		paired, ok, err := h.cfg.Store.PairOf(ctx, me)
@@ -322,6 +326,14 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			return failure("no_reviewer_paired", "No reviewer is paired with this chat, so nothing was sent."+spared+"\n"+h.chatList(ctx, me)), nil, nil
 		}
 		reviewer = paired
+	case isFolderPath(to):
+		// A project folder, not a chat. The message waits there until a
+		// chat that works in the folder takes it; the tool gives it to none.
+		folder, err := resolveFolder(to)
+		if err != nil {
+			return failure("folder_not_found", fmt.Sprintf("%q is not a folder on this computer (%s), so nothing was stored.%s A message for a project is addressed to the full path of the project's folder.", to, err, spared)), nil, nil
+		}
+		reviewer = store.FolderParty(folder)
 	case strings.Contains(to, ":"):
 		if reviewer, err = store.ParseParty(to); err != nil {
 			return failure("invalid_destination", "The destination was not understood: "+err.Error()+"."+spared), nil, nil
@@ -336,7 +348,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 				"No chat is called %q, so nothing was sent.%s A name is found only when it is given exactly as the chat has it.\n%s",
 				to, spared, h.chatList(ctx, me))), nil, nil
 		}
-		reviewer, byName = chat, to
+		reviewer = chat
 	}
 	if reviewer == me {
 		return failure("to_itself", "A chat cannot send to itself. Nothing was stored."+spared), nil, nil
@@ -361,24 +373,18 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 			return failure("claude_chat_not_seen", fmt.Sprintf("%s is not a Claude chat that Dengon has seen, so nothing was stored.%s\n%s",
 				reviewer, spared, h.chatList(ctx, me))), nil, nil
 		}
-		// A message makes the receiving agent start work in another project.
-		// That is acceptable for a chat the user has picked out and named, and
-		// for no other: being listed does not make a chat a destination.
-		if byName == "" && giveName == "" {
-			names, err := h.cfg.Store.NamesOf(ctx, reviewer)
-			if err != nil {
-				return failure("store_error", "The destination could not be checked: "+err.Error()), nil, nil
-			}
-			if len(names) == 0 {
-				return failure("claude_chat_not_named", fmt.Sprintf(
-					"The user has not given %s a name yet, so nothing was sent.%s A Claude chat becomes a destination only once it has a name. "+
-						"If the user's words fit this chat and no other, call `ask` again with `to` set to its id and `name` set to what the user called it. If you are not sure it is the chat they mean, ask them. "+
-						"The user can also name it there, by telling that chat \"you are <name>\".\n%s",
-					reviewer, spared, h.chatList(ctx, me))), nil, nil
-			}
-		}
+		// A Claude chat needs no name to be sent to. The sending agent picks
+		// it from the list by what the user said, and the report of the send
+		// names the chat it went to.
+	case store.HostFolder:
+		// Checked above: the folder exists.
 	default:
-		return failure("invalid_destination", "The destination has to be a Codex chat or a Claude chat. Nothing was stored."+spared), nil, nil
+		return failure("invalid_destination", "The destination has to be a Codex chat, a Claude chat or a project folder. Nothing was stored."+spared), nil, nil
+	}
+	if onReply == store.OnReplyNone && reviewer.Host == store.HostFolder {
+		// A message for a folder has to be taken by a chat, and a note is
+		// what nobody has to take up.
+		return failure("note_to_folder", "A note cannot be left for a project folder: a message there waits to be taken by a chat. Nothing was stored. Send it as a question, with on_reply hold or wake, or send the note to one chat."), nil, nil
 	}
 	if onReply == store.OnReplyNone && reviewer.Host != "claude" {
 		// A Codex chat answers whatever it is sent, and its answer would be
@@ -475,7 +481,7 @@ func (h *handlers) ask(ctx context.Context, req *mcp.CallToolRequest, in askInpu
 	if err := h.ensureFrozenCopies(request, frozen); err != nil {
 		return failure("frozen_copy_problem", "Request "+request.ID+" is stored but was not sent: "+err.Error()), nil, nil
 	}
-	return text(h.deliver(ctx, request) + nameNote), nil, nil
+	return text(h.deliver(ctx, request) + nameNote + h.stillUnanswered(ctx, me, request.ID)), nil, nil
 }
 
 // titles looks up the titles of some Codex chats. A missing title is normal.
@@ -496,6 +502,9 @@ func (h *handlers) titles(ctx context.Context, chats ...store.Presence) map[stri
 func (h *handlers) deliver(ctx context.Context, request store.Request) string {
 	if request.Reviewer.Host == "claude" {
 		return h.deliverToClaude(ctx, request)
+	}
+	if request.Reviewer.Host == store.HostFolder {
+		return h.deliverToFolder(ctx, request)
 	}
 	stored := fmt.Sprintf("Request %s is stored for %s.", request.ID, h.describeParty(ctx, request.Reviewer))
 	if h.cfg.Queue == nil {
@@ -641,6 +650,9 @@ func (h *handlers) claudeTitle(chat store.Party, project string) string {
 // describeParty says which chat a party is, for a report to an agent: the
 // user's name for it if it has one, its id, and where it works.
 func (h *handlers) describeParty(ctx context.Context, chat store.Party) string {
+	if chat.Host == store.HostFolder {
+		return "the project folder " + chat.Session
+	}
 	kind := "the Codex chat"
 	if chat.Host == "claude" {
 		kind = "the Claude chat"
@@ -671,28 +683,8 @@ func (h *handlers) describeParty(ctx context.Context, chat store.Party) string {
 func (h *handlers) inbound(ctx context.Context, request store.Request) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Message from another chat, brought by the Dengon tool. The user did not type it.\n", hook.Marker(request.ID))
-	from := request.Asker.String()
-	if names, _ := h.cfg.Store.NamesOf(ctx, request.Asker); len(names) > 0 {
-		from = fmt.Sprintf("%q (%s)", names[0], request.Asker)
-	}
-	machine := ""
-	if seen, known, _ := h.cfg.Store.LastSeen(ctx, request.Asker); known {
-		machine = onMachine(seen.Machine)
-	}
-	fmt.Fprintf(&b, "From: the %s chat %s, working in %s%s.\n", editorOf(request.Asker), from, request.Project, machine)
-	if request.Authorised {
-		b.WriteString("It was sent at the user's request, with their command.\n")
-	} else {
-		b.WriteString("It was sent by that chat's agent.\n")
-	}
-	fmt.Fprintf(&b, "\n%s\n\n", request.Body)
-	if len(request.Files) > 0 {
-		b.WriteString("Files, as frozen copies made when the message was sent. Read these, not the working files, which may have changed since:\n")
-		for position, file := range request.Files {
-			fmt.Fprintf(&b, "- %s\n  (sha256 %s, copied from %s)\n", h.frozenPath(request.ID, position, file.Path), file.SHA256, file.Path)
-		}
-		b.WriteString("\n")
-	}
+	b.WriteString(h.fromLines(ctx, request))
+	b.WriteString(h.bodyAndFiles(request))
 	if request.Note {
 		b.WriteString("This is a note. No answer is expected, and you do not need to call `reply` for it.\n")
 	} else {
@@ -786,7 +778,14 @@ func (h *handlers) reply(ctx context.Context, req *mcp.CallToolRequest, in reply
 	case errors.Is(err, store.ErrUnknownRequest):
 		return failure("unknown_request", fmt.Sprintf("There is no request with the id %q. Nothing was recorded.", in.RequestID)), nil, nil
 	case errors.Is(err, store.ErrNotReviewer):
-		return failure("not_the_addressed_chat", fmt.Sprintf("Request %s was sent to a different chat, so this chat cannot answer it. Nothing was recorded.", in.RequestID)), nil, nil
+		why := "was sent to a different chat, so this chat cannot answer it"
+		if request, getErr := h.cfg.Store.Get(ctx, strings.TrimSpace(in.RequestID)); getErr == nil && request.Folder != "" {
+			why = "is held by another chat of this folder now, so this chat can no longer answer it. Tell the user"
+			if request.Reviewer.Host == store.HostFolder {
+				why = "waits for its folder and this chat has not taken it. Take it first, with `read`, its request id and take, when the user tells this chat to pick it up"
+			}
+		}
+		return failure("not_the_addressed_chat", fmt.Sprintf("Request %s %s. Nothing was recorded.", in.RequestID, why)), nil, nil
 	case err != nil:
 		return failure("store_error", "The answer could not be recorded: "+err.Error()), nil, nil
 	case !created:
@@ -811,11 +810,23 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 		request, err := h.cfg.Store.Get(ctx, id)
 		// A request this chat is not part of is reported exactly like one that
 		// does not exist, so ids cannot be probed from another chat.
-		if errors.Is(err, store.ErrUnknownRequest) || (err == nil && request.Asker != me && request.Reviewer != me) {
+		// A request addressed to a folder can also be looked at by a Claude
+		// chat that works in that folder, whether or not a chat has taken it.
+		inFolder := err == nil && request.Folder != "" && me.Host == "claude" && h.folderKey() == request.Folder
+		if errors.Is(err, store.ErrUnknownRequest) || (err == nil && request.Asker != me && request.Reviewer != me && !inFolder) {
 			return failure("unknown_request", fmt.Sprintf("There is no request with the id %q for this chat.", id)), nil, nil
 		}
 		if err != nil {
 			return failure("store_error", "The request could not be read: "+err.Error()), nil, nil
+		}
+		if in.Withdraw {
+			return h.withdraw(ctx, me, request), nil, nil
+		}
+		if in.Take || in.TakeOver {
+			return h.take(ctx, me, request, inFolder, in.TakeOver), nil, nil
+		}
+		if inFolder && request.Asker != me && request.Reviewer != me {
+			return text(h.offered(ctx, request)), nil, nil
 		}
 		if in.Notify && request.Asker != me {
 			return failure("notify_not_by_asker", "Only the chat that asked a question can ask to be told about its answer."), nil, nil
@@ -868,6 +879,9 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 	if in.Notify {
 		return failure("notify_without_id", "To be told about an answer, name the question: call `read` with its request_id and notify. Without an id, `read` lists what is waiting."), nil, nil
 	}
+	if in.Take || in.TakeOver || in.Withdraw {
+		return failure("no_request_named", "Name the request: call `read` with its request_id as well. Without an id, `read` lists what is waiting, also for this project folder."), nil, nil
+	}
 
 	pending, err := h.cfg.Store.Pending(ctx, me)
 	if err != nil {
@@ -894,6 +908,9 @@ func (h *handlers) read(ctx context.Context, req *mcp.CallToolRequest, in readIn
 		if len(lines) > 0 {
 			parts = append(parts, "Asked of this chat and not answered yet. `read` with the request id shows one in full; `reply` answers it:\n"+strings.Join(lines, "\n"))
 		}
+	}
+	if forFolder := h.waitingHere(ctx, me); forFolder != "" {
+		parts = append(parts, forFolder)
 	}
 	heldListed := false
 	for _, request := range pending {
@@ -935,9 +952,13 @@ func describe(r store.Request, wholeQuestion bool) string {
 	if !wholeQuestion {
 		question = firstLine(r.Body)
 	}
-	head := fmt.Sprintf("Request %s, asked %s of %s.\nQuestion: %s", r.ID, clock(r.CreatedAt), r.Reviewer, question)
+	head := fmt.Sprintf("Request %s, asked %s of %s.\nQuestion: %s", r.ID, clock(r.CreatedAt), sentTo(r), question)
 	if r.Answer == nil {
-		return head + "\n" + waitingLine(r)
+		waited := ""
+		if !r.Note && !r.Withdrawn {
+			waited = " It was sent " + elapsed(time.Since(r.CreatedAt)) + " ago."
+		}
+		return head + "\n" + waitingLine(r) + waited
 	}
 	what, kind := "answer", "a second opinion to weigh"
 	if colleague(r) {
@@ -952,8 +973,18 @@ func describe(r store.Request, wholeQuestion bool) string {
 // waitingLine says how far an unanswered request has got, claiming no more
 // than was observed.
 func waitingLine(r store.Request) string {
+	switch {
+	case r.Withdrawn:
+		return "It was withdrawn by the chat that sent it, and no chat can take it."
+	case r.Reviewer.Host == store.HostFolder && r.Queued:
+		return "It waits in that folder and no chat has taken it yet. A Claude chat there takes it when the user tells that chat to pick it up."
+	case r.Reviewer.Host == store.HostFolder:
+		return "It is stored but has not been handed over."
+	}
 	if r.Reviewer.Host == "claude" {
 		switch {
+		case r.Presented && r.Folder != "":
+			return "It was taken by that chat, which has not replied yet."
 		case r.Presented && r.Note:
 			return "It was posted into that chat."
 		case r.Presented:
@@ -992,7 +1023,19 @@ func heldLine(r store.Request) string {
 	if r.Answer == nil {
 		state = waitingLine(r)
 	}
-	return fmt.Sprintf("Held: request %s, asked %s of %s. %s\nQuestion: %s", r.ID, clock(r.CreatedAt), r.Reviewer, state, firstLine(r.Body))
+	return fmt.Sprintf("Held: request %s, asked %s of %s. %s\nQuestion: %s", r.ID, clock(r.CreatedAt), sentTo(r), state, firstLine(r.Body))
+}
+
+// sentTo names what a request was sent to: a chat by its id, or a project
+// folder, with the chat that took it there once one has.
+func sentTo(r store.Request) string {
+	switch {
+	case r.Reviewer.Host == store.HostFolder:
+		return "the project folder " + r.Folder
+	case r.Folder != "":
+		return fmt.Sprintf("the project folder %s, where %s took it", r.Folder, r.Reviewer)
+	}
+	return r.Reviewer.String()
 }
 
 func clock(t time.Time) string { return t.Local().Format("2006-01-02 15:04:05") }
