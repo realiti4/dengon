@@ -1,8 +1,8 @@
 name: release
 
 # A version tag, such as v0.1.0, builds the release: the program for each
-# system, a list of checksums, the release on GitHub that holds them, and the
-# recipe for Homebrew in the tap.
+# system, a list of checksums, the release on GitHub that holds them, the
+# recipe for Homebrew in the tap, and the packages on npm.
 on:
   push:
     tags: ["v*"]
@@ -38,3 +38,19 @@ jobs:
         if: ${{ !github.event.repository.private }}
         with:
           subject-checksums: ./dist/checksums.txt
+      # The npm packages are built from the very files of this release. npm
+      # accepts them from this workflow without a token: the packages name
+      # it as their trusted publisher (see npm/trust.sh). Should this step
+      # fail, the release stands, and npm/publish.sh publishes the version
+      # from a computer.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish to npm
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          node npm/build.mjs "$version" dist "$RUNNER_TEMP/npm"
+          for package in dengon-linux-x64 dengon-linux-arm64 dengon-darwin-x64 dengon-darwin-arm64 dengon; do
+            (cd "$RUNNER_TEMP/npm/$package" && npm publish --access public)
+          done

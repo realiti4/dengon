@@ -23,6 +23,14 @@ To check as well which commit and which build produced the file, with GitHub's c
 gh attestation verify dengon_*.tar.gz --repo realiti4/dengon
 ```
 
+### With npm
+
+```sh
+npm install -g dengon
+```
+
+npm installs the program for your system as a package of its own. No script runs at install time.
+
 ### With Go
 
 ```sh
