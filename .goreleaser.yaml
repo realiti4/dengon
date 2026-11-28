@@ -1,0 +1,40 @@
+# Builds the files a release offers: one archive per system and a list of
+# their checksums. Run by .github/workflows/release.yml on a version tag.
+version: 2
+project_name: dengon
+
+builds:
+  - id: dengon
+    main: ./cmd/dengon
+    binary: dengon
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - formats:
+      - tar.gz
+    name_template: "dengon_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+# The release is made as a draft, so that it can be looked at before anyone
+# else sees it; publishing it is one click on its page.
+release:
+  draft: true
+
+changelog:
+  disable: true
