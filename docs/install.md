@@ -31,6 +31,12 @@ npm install -g dengon
 
 npm installs the program for your system as a package of its own. No script runs at install time.
 
+### With Homebrew
+
+```sh
+brew install --cask realiti4/tap/dengon
+```
+
 ### With Go
 
 ```sh
@@ -62,9 +68,11 @@ Two things are then yours:
 
 ## Upgrade
 
-Get the new program the same way, then run its setup:
+Get the new program the same way you installed it, then run its setup:
 
 ```sh
+npm install -g dengon@latest          # with npm
+brew upgrade --cask dengon            # with Homebrew
 dengon setup
 ```
 

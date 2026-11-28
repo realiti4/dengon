@@ -44,7 +44,7 @@ import (
 
 // version is the release this program was built as. A release build sets it
 // from the tag; a build from the source tree keeps the value written here.
-var version = "0.1.0"
+var version = "0.1.1"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
