@@ -332,8 +332,8 @@ func TestTheLimitOnStartedSessions(t *testing.T) {
 	// Both chats see the same computer.
 	share := func() { second.sessions = append([]claude.Session(nil), sender.sessions...) }
 
-	// Two from one chat and one from another. A chat's own limit of three
-	// plain requests in ten minutes is a different one, kept as before.
+	// Two from one chat and one from another. A chat's own limit on plain
+	// requests in ten minutes is a different one, kept as before.
 	var asks []map[string]any
 	for i := 0; i < 2; i++ {
 		asks = append(asks, map[string]any{"to": folder, "body": "Task " + string(rune('A'+i)) + ".", "start": true})

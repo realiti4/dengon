@@ -81,7 +81,7 @@ When your agent attaches files, each is copied at that moment. The other agent r
 
 ## Your go-ahead
 
-Your agent may send three requests in ten minutes on its own. After that it needs you. In Claude Code, the command
+Your agent may send ten requests in ten minutes on its own. After that it needs you. In Claude Code, the command
 
 ```
 /second-opinion <what to review>

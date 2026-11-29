@@ -81,13 +81,14 @@ const (
 // A request is either backed by the human's go-ahead, given with a command
 // only they can run, or it is plain: the agent sent it, normally because the
 // human asked in plain words, which the tool cannot verify. Plain requests
-// are limited: one chat may send PlainLimit of them within PlainWindow. A
-// person asks for another opinion a few times an hour at most; a chat that
-// sends more than this in minutes is not acting for a person. The limit slows
-// an agent that keeps asking by itself. It cannot stop one for good: only the
+// are limited: one chat may send PlainLimit of them within PlainWindow. One
+// thing a person says can be several requests, the same question to two
+// chats and a note to a third, and a few of those fit in ten minutes; a chat
+// that sends more than this is not acting for a person. The limit slows an
+// agent that keeps asking by itself. It cannot stop one for good: only the
 // human can, which is what the go-ahead is for.
 const (
-	PlainLimit  = 3
+	PlainLimit  = 10
 	PlainWindow = 10 * time.Minute
 )
 

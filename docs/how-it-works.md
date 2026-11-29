@@ -42,7 +42,7 @@ Posting into a chat's inbox gives no acknowledgement. If a post was started and 
 ## Limits it keeps
 
 - A request has one answer.
-- An agent may send three requests in ten minutes without you. `/second-opinion` in Claude Code is your go-ahead for one review and does not count against that.
+- An agent may send ten requests in ten minutes without you. `/second-opinion` in Claude Code is your go-ahead for one review and does not count against that.
 - A message can carry up to eight files of at most 2 MB each, copied when the message is sent.
 - Sessions are started only in folders you allowed. A handoff gets one, and three are at work at most.
 - A message from another chat is always marked as such. It is another agent's words, never yours, and cannot approve anything in your name.

@@ -644,8 +644,10 @@ func TestAPlainRequestCanWakeAndAHeldOneCanBeChangedLater(t *testing.T) {
 
 	// The plain ones count toward one limit whatever happens on their answer;
 	// the backed one does not count.
-	if _, _, err := s.CreatePlainRequest(ctx, claudeA, codexR, "/project", "a third plain one", nil, OnReplyWake); err != nil {
-		t.Fatalf("the third plain request is within the limit: %v", err)
+	for n := 3; n <= PlainLimit; n++ {
+		if _, _, err := s.CreatePlainRequest(ctx, claudeA, codexR, "/project", fmt.Sprintf("plain request %d", n), nil, OnReplyWake); err != nil {
+			t.Fatalf("plain request %d of %d is within the limit: %v", n, PlainLimit, err)
+		}
 	}
 	if _, _, err := s.CreatePlainRequest(ctx, claudeA, codexR, "/project", "one too many", nil, OnReplyWake); !errors.Is(err, ErrTooManyPlain) {
 		t.Fatalf("a waking plain request past the limit is refused, got %v", err)
